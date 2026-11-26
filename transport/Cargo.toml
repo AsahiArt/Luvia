@@ -2,8 +2,9 @@
 name = "luvia-transport"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.98"
-license = "Apache-2.0"
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
 authors = ["AsahiArt"]
 description = "Pinned SSH transport for Luvia host bridge sessions"
 publish = false

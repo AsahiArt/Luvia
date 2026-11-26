@@ -2,9 +2,9 @@
 name = "luvia-host"
 version = "0.2.0"
 edition = "2021"
-rust-version = "1.98"
-
-license = "Apache-2.0"
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
 description = "Owner-local SSH companion that pairs devices and bridges UHP over a forced command"
 authors = ["AsahiArt"]
 publish = false
