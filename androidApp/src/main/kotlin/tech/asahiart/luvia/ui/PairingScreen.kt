@@ -1,6 +1,7 @@
 package tech.asahiart.luvia.ui
 
 import android.Manifest
+import android.content.ClipData
 import android.content.pm.PackageManager
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -37,7 +38,7 @@ import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material3.Button
@@ -57,6 +58,7 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
@@ -76,13 +78,13 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.boundsInParent
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
-import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.ClipEntry
+import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
@@ -96,6 +98,7 @@ import kotlin.math.cos
 import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import tech.asahiart.luvia.HostRole
 import tech.asahiart.luvia.Outcome
 import tech.asahiart.luvia.PairingCodes
@@ -141,7 +144,7 @@ fun PairingScreen(
                     onCancel()
                     onBack()
                 }) {
-                    Icon(Icons.Filled.ArrowBack, contentDescription = stringResource(R.string.back))
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = stringResource(R.string.back))
                 }
             } else {
                 Spacer(Modifier.width(12.dp))
@@ -250,7 +253,8 @@ private fun PairingRitual(
     var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
     val started by remember(draft.command) { mutableLongStateOf(System.currentTimeMillis()) }
     val context = LocalContext.current
-    val clipboard = LocalClipboardManager.current
+    val clipboard = LocalClipboard.current
+    val clipboardScope = rememberCoroutineScope()
     val focus = LocalFocusManager.current
     val remaining = (5 * 60_000L - (nowMs - started)).coerceAtLeast(0)
     val decoded = remember(longCode) {
@@ -492,7 +496,9 @@ private fun PairingRitual(
                     maxLines = 1,
                 )
                 TextButton(onClick = {
-                    clipboard.setText(AnnotatedString(draft.command))
+                    clipboardScope.launch {
+                        clipboard.setClipEntry(ClipEntry(ClipData.newPlainText("luvia", draft.command)))
+                    }
                     copied = true
                 }) {
                     Text(if (copied) stringResource(R.string.copied) else stringResource(R.string.copy))

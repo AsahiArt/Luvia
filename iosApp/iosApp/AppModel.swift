@@ -166,13 +166,18 @@ final class AppModel {
         } else {
             material = trimmed
         }
+        let addresses = parseConnectionAddresses(raw: host)
+        let trimmedUser = user.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedPort = port.trimmingCharacters(in: .whitespacesAndNewlines)
+        let pairingPort = Int32(trimmedPort).map { KotlinInt(int: $0) }
+        let pairingUser = trimmedUser.isEmpty ? nil : trimmedUser
         do {
             let outcome = try await manager.completePairing(
                 draft: draft,
                 rawCode: material,
-                addresses: [],
-                port: nil,
-                user: nil
+                addresses: addresses,
+                port: pairingPort,
+                user: pairingUser
             )
             switch onEnum(of: outcome) {
             case .ok(let ok):
@@ -185,18 +190,6 @@ final class AppModel {
                 autoConnectAttempted.insert(profile.hostId)
                 bindUhp(hostID: profile.hostId)
                 hostUhp()?.shown()
-                if !host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    || !port.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    || !user.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                {
-                    _ = await updateConnection(
-                        hostID: profile.hostId,
-                        name: profile.name,
-                        hosts: host,
-                        port: port,
-                        user: user
-                    )
-                }
                 return .success(profile)
             case .err(let err):
                 return .failure(UserFacingError(message: pairingOutcomeMessage(err.failure, rawCode: material)))

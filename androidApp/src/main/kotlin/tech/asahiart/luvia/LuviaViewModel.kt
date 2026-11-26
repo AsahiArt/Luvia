@@ -371,9 +371,6 @@ class LuviaViewModel(
             PushRegistrar.registerApp(uiContext)
             PushRegistrar.cachedEndpoint(appContext)?.let { applyPushEndpoint(it) }
         } else {
-            manager.hosts.value.forEach { runtime ->
-                uhpRegistry.workspace(runtime.profile.hostId).setPushEnabled(false)
-            }
             PushRegistrar.unregisterApp(appContext)
             manager.setPushRegistration(null)
         }
@@ -382,9 +379,6 @@ class LuviaViewModel(
     private fun applyPushEndpoint(endpoint: String) {
         val registration = PushRegistration(kind = "unifiedpush", token = endpoint)
         manager.setPushRegistration(registration)
-        manager.hosts.value.forEach { runtime ->
-            uhpRegistry.workspace(runtime.profile.hostId).setPushEnabled(true)
-        }
     }
 
 

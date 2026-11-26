@@ -42,7 +42,8 @@ extension AppModel {
                 hostUhp()?.setPushEnabled(enabled: true)
             }
         } else {
-            hostUhp()?.setPushEnabled(enabled: false)
+            pushSyncedHostIDs.removeAll()
+            manager.setPushRegistration(registration: nil)
         }
     }
 
