@@ -189,6 +189,7 @@ class SessionEngineTest {
         assertEquals(1, factory.opens)
     }
 
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     @Test
     fun reopenedUnaryReturnsProveRejectedInsteadOfBridge() = runTest {
         val factory =
@@ -238,6 +239,58 @@ class SessionEngineTest {
         val err = assertIs<Outcome.Err<List<DiscoveredSession>>>(LuviaClient(factory).discover())
         val bridge = assertIs<Failure.Bridge>(err.failure)
         assertEquals("boom", bridge.reason)
+    }
+
+    @Test
+    fun activeChannelsReturnToZeroAfterStreamCloseOrOpenFailure() = runTest {
+        var failControl = false
+        val factory =
+            ScriptedFactory(backgroundScope) { framer ->
+                val prelude = parseObject(framer.readFrame())
+                if ((prelude["operation"] as? JsonPrimitive)?.content != "open") return@ScriptedFactory
+                framer.writeFrame("""{"version":1,"status":"ready","session":"default"}""")
+                while (true) {
+                    val request =
+                        try {
+                            decodeUhpRequest(framer.readFrame())
+                        } catch (error: kotlinx.coroutines.CancellationException) {
+                            throw error
+                        } catch (_: Exception) {
+                            return@ScriptedFactory
+                        }
+                    if (request.method == Methods.TERMINAL_CONTROL && failControl) {
+                        framer.writeFrame(
+                            """{"id":"${request.id}","error":{"code":"conflict","message":"busy"}}""",
+                        )
+                    } else {
+                        val result =
+                            if (request.method == Methods.CAPABILITIES) {
+                                CONTROL_CAPABILITIES
+                            } else {
+                                """{"type":"ok"}"""
+                            }
+                        framer.writeFrame("""{"id":"${request.id}","result":$result}""")
+                    }
+                }
+            }
+        val session = (LuviaClient(factory).open("default") as Outcome.Ok).value
+        val baseline = session.engine.activeChannelCount()
+        assertTrue(baseline > 0)
+        val identity =
+            TerminalIdentity(
+                serverGeneration = "11111111111111111111111111111111",
+                terminalId = "22222222222222222222222222222222",
+                paneId = "7",
+            )
+        val control = assertIs<Outcome.Ok<TerminalControl>>(session.openControl(identity)).value
+        assertTrue(session.engine.activeChannelCount() > baseline)
+        control.close()
+        assertEquals(baseline, session.engine.activeChannelCount())
+        failControl = true
+        assertIs<Outcome.Err<TerminalControl>>(session.openControl(identity))
+        assertEquals(baseline, session.engine.activeChannelCount())
+        session.close()
+        assertEquals(0, session.engine.activeChannelCount())
     }
 
     private fun assertIsOk(outcome: Outcome<*>) {
@@ -357,6 +410,9 @@ class SessionEngineTest {
         }
 
     private companion object {
+        const val CONTROL_CAPABILITIES: String =
+            """{"type":"uhp_capabilities","protocol":{"name":"luvus-uhp","major":1,"minor":0},"methods":["uhp.capabilities","session.snapshot","terminal.backend.control"],"session":"default","event_sequence":10,"server_generation":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"""
+
         val DEFAULT_METHODS =
             listOf(
                 Methods.CAPABILITIES,

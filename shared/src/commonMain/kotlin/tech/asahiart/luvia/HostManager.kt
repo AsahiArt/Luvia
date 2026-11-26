@@ -1,9 +1,13 @@
 package tech.asahiart.luvia
 
+import kotlin.concurrent.atomics.AtomicBoolean
+import kotlin.concurrent.atomics.ExperimentalAtomicApi
 import kotlin.time.Clock
 import kotlin.time.ExperimentalTime
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -21,6 +25,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
 public sealed class HostLink {
@@ -71,12 +76,14 @@ public class HostManager internal constructor(
 
     private val store: HostStore = store
     private val vault: DeviceKeyVault = vault
+    private val cleanupScope: CoroutineScope = CoroutineScope(scope.coroutineContext + SupervisorJob())
     private val job: Job = SupervisorJob(scope.coroutineContext[Job])
     private val mgrScope: CoroutineScope = CoroutineScope(scope.coroutineContext + job)
     private val mutex: Mutex = Mutex()
     private val live: MutableMap<String, LiveHost> = mutableMapOf()
     private val links: MutableMap<String, HostLink> = mutableMapOf()
     private val connectJobs: MutableMap<String, Job> = mutableMapOf()
+    private val topologyJobs: MutableMap<String, Job> = mutableMapOf()
     private val connectWatches: MutableStateFlow<Map<String, ConnectWatch>> = MutableStateFlow(emptyMap())
     private var catalogHosts: List<HostProfile> = emptyList()
     private val hostsState: MutableStateFlow<List<HostRuntime>> =
@@ -120,6 +127,11 @@ public class HostManager internal constructor(
     public fun unregisterPush() {
         pushEnabled = false
         mgrScope.launch { unregisterLiveHosts() }
+    }
+
+    /** Registers or clears push on one live host. Does not change the global registration. */
+    public fun setPushEnabled(hostId: String, enabled: Boolean) {
+        mgrScope.launch { setPushEnabledOn(hostId, enabled) }
     }
 
     init {
@@ -261,6 +273,7 @@ public class HostManager internal constructor(
                 lastUpdatedEpochMs = nowEpochMs(),
             )
         store.upsert(updated)
+        flushTopology(hostId)
         val shouldReconnect =
             mutex.withLock {
                 catalogHosts = catalogHosts.map { if (it.hostId == hostId) updated else it }
@@ -331,15 +344,18 @@ public class HostManager internal constructor(
 
     /** Cancels the computer's connect job and waits until that coroutine has left. */
     private suspend fun retireConnect(hostKey: String) {
-        val running = mutex.withLock { connectJobs.remove(hostKey) }
-        running?.cancel()
-        running?.join()
-        val removed =
-            mutex.withLock {
-                links.remove(hostKey)
-                live.remove(hostKey)
-            }
-        removed?.close()
+        withContext(NonCancellable) {
+            flushTopology(hostKey)
+            val running = mutex.withLock { connectJobs.remove(hostKey) }
+            running?.cancel()
+            running?.join()
+            val removed =
+                mutex.withLock {
+                    links.remove(hostKey)
+                    live.remove(hostKey)
+                }
+            removed?.close()
+        }
     }
 
     /**
@@ -376,14 +392,17 @@ public class HostManager internal constructor(
 
     public fun disconnect(hostId: String) {
         mgrScope.launch {
-            val liveHost =
-                mutex.withLock {
-                    connectJobs.remove(hostId)?.cancel()
-                    val removed = live.remove(hostId)
-                    links[hostId] = HostLink.Idle
-                    removed
-                }
-            liveHost?.close()
+            withContext(NonCancellable) {
+                flushTopology(hostId)
+                val removed =
+                    mutex.withLock {
+                        connectJobs.remove(hostId)?.cancel()
+                        val host = live.remove(hostId)
+                        links[hostId] = HostLink.Idle
+                        host
+                    }
+                removed?.close()
+            }
             runCatching {
                 store.updateStatus(hostId, HostStatus.Stale, nowEpochMs())
             }
@@ -434,13 +453,30 @@ public class HostManager internal constructor(
         hostsState.value.firstOrNull { it.profile.hostId == hostId }?.link
 
     public fun close() {
-        connectJobs.values.forEach { it.cancel() }
-        connectJobs.clear()
-        val closing = live.values.toList()
-        live.clear()
-        links.clear()
-        closing.forEach { it.close() }
         job.cancel()
+        cleanupScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            withContext(NonCancellable) {
+                val (jobs, closing, pendingTopology) =
+                    mutex.withLock {
+                        val runningJobs = connectJobs.values + topologyJobs.values
+                        connectJobs.clear()
+                        topologyJobs.clear()
+                        val hosts = live.values.toList()
+                        val pending =
+                            live.mapNotNull { (hostId, host) ->
+                                host.cachedTopology()?.let { hostId to it }
+                            }
+                        live.clear()
+                        links.clear()
+                        Triple(runningJobs, hosts, pending)
+                    }
+                jobs.forEach { it.cancel() }
+                for ((hostId, topology) in pendingTopology) {
+                    runCatching { store.rememberTopology(hostId, topology) }
+                }
+                closing.forEach { it.close() }
+            }
+        }
     }
 
     private suspend fun connectLoop(hostId: String, generation: Long) {
@@ -516,53 +552,46 @@ public class HostManager internal constructor(
                 is Outcome.Err -> return fail(result.failure)
                 is Outcome.Ok -> result.value
             }
-        store.setLastConnectedAddress(hostId, connected.address)
-        val cachedSessionName = profile.topology?.sessionName?.takeIf { it.isNotEmpty() }
-        var chosen: DiscoveredSession? = null
-        var session: LuviaSession? = null
-        var sessionName = cachedSessionName
-        if (cachedSessionName != null) {
-            when (val result = connected.host.client.open(cachedSessionName)) {
-                is Outcome.Ok -> session = result.value
-                is Outcome.Err -> {
-                    if (!isUnknownSession(result.failure)) {
-                        connected.host.close()
-                        return fail(result.failure)
+        var handedOff = false
+        try {
+            store.setLastConnectedAddress(hostId, connected.address)
+            val cachedSessionName = profile.topology?.sessionName?.takeIf { it.isNotEmpty() }
+            var chosen: DiscoveredSession? = null
+            var session: LuviaSession? = null
+            var sessionName = cachedSessionName
+            if (cachedSessionName != null) {
+                when (val result = connected.host.client.open(cachedSessionName)) {
+                    is Outcome.Ok -> session = result.value
+                    is Outcome.Err -> {
+                        if (!isUnknownSession(result.failure)) {
+                            return fail(result.failure)
+                        }
                     }
                 }
             }
-        }
-        if (session == null) {
-            val discovered =
-                when (val result = connected.host.client.discover()) {
-                    is Outcome.Err -> {
-                        connected.host.close()
-                        return fail(result.failure)
+            if (session == null) {
+                val discovered =
+                    when (val result = connected.host.client.discover()) {
+                        is Outcome.Err -> return fail(result.failure)
+                        is Outcome.Ok -> result.value
                     }
-                    is Outcome.Ok -> result.value
-                }
-            chosen =
-                discovered.firstOrNull { it.isDefault && it.running }
-                    ?: discovered.firstOrNull { it.running }
-                    ?: discovered.firstOrNull { it.isDefault }
-                    ?: discovered.firstOrNull()
-            sessionName = chosen?.name ?: "default"
-            session =
-                when (val result = connected.host.client.open(sessionName)) {
-                    is Outcome.Err -> {
-                        connected.host.close()
-                        return fail(result.failure)
+                chosen =
+                    discovered.firstOrNull { it.isDefault && it.running }
+                        ?: discovered.firstOrNull { it.running }
+                        ?: discovered.firstOrNull { it.isDefault }
+                        ?: discovered.firstOrNull()
+                sessionName = chosen?.name ?: "default"
+                session =
+                    when (val result = connected.host.client.open(sessionName)) {
+                        is Outcome.Err -> return fail(result.failure)
+                        is Outcome.Ok -> result.value
                     }
-                    is Outcome.Ok -> result.value
-                }
-        }
-        val opened = session!!
-        val openedName = sessionName ?: "default"
-        val backend =
-            opened.backend.takeIf { it == "herdr" } ?: chosen?.backend ?: "luvus"
-        mutex.withLock {
-            live.remove(hostId)?.close()
-            live[hostId] =
+            }
+            val opened = session
+            val openedName = sessionName ?: "default"
+            val backend =
+                opened.backend.takeIf { it == "herdr" } ?: chosen?.backend ?: "luvus"
+            val nextHost =
                 LiveHost(
                     connection = connected,
                     session = opened,
@@ -570,19 +599,39 @@ public class HostManager internal constructor(
                     sessionName = openedName,
                     backend = backend,
                 )
-        }
-        val pulled = pullSessionState(hostId, opened)
-        if (pulled is Outcome.Err) {
-            connected.host.close()
-            mutex.withLock { live.remove(hostId) }
-            return fail(pulled.failure)
-        }
+            val replaced =
+                mutex.withLock {
+                    if (!job.isActive) {
+                        null
+                    } else {
+                        val old = live.put(hostId, nextHost)
+                        handedOff = true
+                        old
+                    }
+                }
+            if (!handedOff) {
+                return fail(Failure.Closed())
+            }
+            replaced?.close()
+            val pulled = pullSessionState(hostId, opened)
+            if (pulled is Outcome.Err) {
+                val removed = mutex.withLock { if (live[hostId] === nextHost) live.remove(hostId) else null }
+                removed?.close()
+                return fail(pulled.failure)
+            }
 
-        syncPushAfterConnect(opened)
+            syncPushAfterConnect(opened)
 
-        store.updateStatus(hostId, HostStatus.Reachable, nowEpochMs())
-        setLink(hostId, HostLink.Online(connected.address, openedName))
-        return ok(opened)
+            store.updateStatus(hostId, HostStatus.Reachable, nowEpochMs())
+            setLink(hostId, HostLink.Online(connected.address, openedName))
+            return ok(opened)
+        } finally {
+            if (!handedOff) {
+                withContext(NonCancellable) {
+                    connected.host.close()
+                }
+            }
+        }
     }
 
     private suspend fun pullSessionState(hostId: String, session: LuviaSession): Outcome<Unit> =
@@ -706,8 +755,29 @@ public class HostManager internal constructor(
             live[hostId]?.snapshot = projection.snapshot
             live[hostId]?.agents = projection.agents
             live[hostId]?.tasks = tasks
+            publishLocked(catalogHosts)
         }
         if (projection.terminalOnly) return
+        scheduleTopologyRemember(hostId)
+    }
+
+    private suspend fun scheduleTopologyRemember(hostId: String) {
+        val next =
+            mgrScope.launch {
+                delay(TOPOLOGY_REMEMBER_DELAY_MS)
+                rememberLiveTopology(hostId)
+            }
+        val previous =
+            mutex.withLock {
+                val old = topologyJobs.put(hostId, next)
+                old
+            }
+        previous?.cancel()
+    }
+
+    private suspend fun flushTopology(hostId: String) {
+        val pending = mutex.withLock { topologyJobs.remove(hostId) }
+        pending?.cancel()
         rememberLiveTopology(hostId)
     }
 
@@ -792,9 +862,29 @@ public class HostManager internal constructor(
         var forcedLink: HostLink? = null
         var lastFailure: Failure? = null
 
-        fun close() {
+        @OptIn(ExperimentalAtomicApi::class)
+        private val shutDown = AtomicBoolean(false)
+
+        fun cachedTopology(): CachedTopology? {
+            val snap = snapshot ?: return null
+            return CachedTopology(
+                sessionName = snap.sessionName,
+                serverGeneration = snap.serverGeneration,
+                eventSequence = snap.eventSequence,
+                workspaces = snap.workspaces,
+                agents = agents.ifEmpty { snap.agents },
+                tasks = tasks,
+                capturedAtEpochMs = nowEpochMs(),
+            )
+        }
+
+        @OptIn(ExperimentalAtomicApi::class)
+        suspend fun close() {
+            if (shutDown.exchange(true)) return
             session.close()
-            connection.host.client.close()
+            withContext(NonCancellable) {
+                connection.host.close()
+            }
         }
     }
 
@@ -817,6 +907,17 @@ public class HostManager internal constructor(
                 is Outcome.Ok -> Unit
                 is Outcome.Err -> Unit
             }
+        }
+    }
+
+    private suspend fun setPushEnabledOn(hostId: String, enabled: Boolean) {
+        val session = mutex.withLock { live[hostId]?.session } ?: return
+        if (enabled) {
+            val registration = pushRegistrationState.value ?: return
+            if (!session.supports(UhpMethods.PUSH_REGISTER)) return
+            session.registerPush(registration)
+        } else if (session.supports(UhpMethods.PUSH_UNREGISTER)) {
+            session.unregisterPush()
         }
     }
 
@@ -914,4 +1015,6 @@ private fun backoffMs(attempt: Int): Long {
 }
 
 @OptIn(ExperimentalTime::class)
+private const val TOPOLOGY_REMEMBER_DELAY_MS: Long = 1_000L
+
 private fun nowEpochMs(): Long = Clock.System.now().toEpochMilliseconds()

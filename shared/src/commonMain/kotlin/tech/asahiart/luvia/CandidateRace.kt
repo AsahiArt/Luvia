@@ -1,3 +1,5 @@
+@file:OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+
 package tech.asahiart.luvia
 
 import kotlin.coroutines.cancellation.CancellationException

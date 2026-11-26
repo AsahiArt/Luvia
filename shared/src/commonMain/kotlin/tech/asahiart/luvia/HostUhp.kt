@@ -56,7 +56,7 @@ public class HostUhp(
     private val stateFlow: MutableStateFlow<HostUhpState> = MutableStateFlow(HostUhpState())
     private val ctx: UhpContext = UhpContext(session, runtime, stateFlow, uhpScope)
     private val agents: AgentBoard = AgentBoard(ctx)
-    private val hostId: String get() = runtime()?.profile?.id.orEmpty()
+    private val hostId: String get() = runtime()?.profile?.hostId.orEmpty()
     private val review: ReviewBoard = ReviewBoard(ctx)
     private val tasks: TaskBoard = TaskBoard(ctx)
     private val files: FilesBoard = FilesBoard(ctx)
@@ -379,12 +379,9 @@ public class HostUhp(
 
     public fun setPushEnabled(enabled: Boolean) {
         val mgr = manager ?: return
-        if (enabled) {
-            val registration = mgr.pushRegistration.value ?: return
-            mgr.registerPush(registration)
-        } else {
-            mgr.unregisterPush()
-        }
+        val id = hostId
+        if (id.isEmpty()) return
+        mgr.setPushEnabled(id, enabled)
     }
 
     internal fun applyBusEvent(event: BusEvent) {

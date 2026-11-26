@@ -2,7 +2,11 @@ package tech.asahiart.luvia.internal.uhp
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.collect
+import tech.asahiart.luvia.AcpAgentKind
 import tech.asahiart.luvia.AcpEvent
 import tech.asahiart.luvia.AcpHistorySession
 import tech.asahiart.luvia.AcpOpenMode
@@ -10,6 +14,7 @@ import tech.asahiart.luvia.AcpRunState
 import tech.asahiart.luvia.AcpSession
 import tech.asahiart.luvia.AcpState
 import tech.asahiart.luvia.Failure
+import tech.asahiart.luvia.LuviaSession
 import tech.asahiart.luvia.AcpStopReason
 import tech.asahiart.luvia.AcpToolCall
 import tech.asahiart.luvia.AcpToolCallUpdate
@@ -80,45 +85,64 @@ internal class AcpBoard(private val ctx: UhpContext) {
         }
         ctx.update { it.copy(acp = it.acp.copy(historyLoading = true, errorText = null)) }
         ctx.launch {
+            val pages =
+                coroutineScope {
+                    agents
+                        .map { agent -> async { listAgentHistory(client, agent) } }
+                        .awaitAll()
+                }
             val rows = ArrayList<AcpHistorySession>()
-            for (agent in agents) {
-                var cursor: String? = null
-                var pages = 0
-                while (pages < 8) {
-                    pages += 1
-                    when (val result = client.acpSessionList(agent.id, cursor = cursor)) {
-                        is Outcome.Ok -> {
-                            for (session in result.value.sessions) {
-                                val cwd = session.cwd?.takeIf { it.isNotBlank() } ?: continue
-                                rows +=
-                                    AcpHistorySession(
-                                        agentId = agent.id,
-                                        agentName = agent.name,
-                                        sessionId = session.sessionId,
-                                        cwd = cwd,
-                                        title = session.title,
-                                        updatedAt = session.updatedAt,
-                                    )
-                            }
-                            val next = result.value.nextCursor?.takeIf { it.isNotBlank() && it != cursor }
-                            if (next == null) break
-                            cursor = next
-                        }
-                        is Outcome.Err -> {
-                            val unsupported =
-                                result.failure is Failure.Remote && result.failure.code == "acp_unsupported"
-                            if (!unsupported && rows.isEmpty()) {
-                                ctx.update {
-                                    it.copy(acp = it.acp.copy(errorText = result.failure.userMessage()))
-                                }
-                            }
-                            break
-                        }
-                    }
+            var firstError: String? = null
+            for (page in pages) {
+                rows += page.rows
+                val failure = page.failure ?: continue
+                val unsupported = failure is Failure.Remote && failure.code == "acp_unsupported"
+                if (!unsupported && firstError == null) {
+                    firstError = failure.userMessage()
                 }
             }
-            ctx.update { it.copy(acp = it.acp.copy(history = rows, historyLoading = false)) }
+            val finalError = if (rows.isEmpty()) firstError else null
+            ctx.update { current ->
+                current.copy(
+                    acp =
+                        current.acp.copy(
+                            history = rows,
+                            historyLoading = false,
+                            errorText = finalError,
+                        ),
+                )
+            }
         }
+    }
+
+    private suspend fun listAgentHistory(client: LuviaSession, agent: AcpAgentKind): AgentHistoryPage {
+        val rows = ArrayList<AcpHistorySession>()
+        var cursor: String? = null
+        var pages = 0
+        while (pages < 8) {
+            pages += 1
+            when (val result = client.acpSessionList(agent.id, cursor = cursor)) {
+                is Outcome.Ok -> {
+                    for (session in result.value.sessions) {
+                        val cwd = session.cwd?.takeIf { it.isNotBlank() } ?: continue
+                        rows +=
+                            AcpHistorySession(
+                                agentId = agent.id,
+                                agentName = agent.name,
+                                sessionId = session.sessionId,
+                                cwd = cwd,
+                                title = session.title,
+                                updatedAt = session.updatedAt,
+                            )
+                    }
+                    val next = result.value.nextCursor?.takeIf { it.isNotBlank() && it != cursor }
+                    if (next == null) return AgentHistoryPage(rows, null)
+                    cursor = next
+                }
+                is Outcome.Err -> return AgentHistoryPage(rows, result.failure)
+            }
+        }
+        return AgentHistoryPage(rows, null)
     }
 
     fun launch() {
@@ -414,6 +438,11 @@ internal class AcpBoard(private val ctx: UhpContext) {
         return "acp-$nextItem"
     }
 }
+
+private data class AgentHistoryPage(
+    val rows: List<AcpHistorySession>,
+    val failure: Failure?,
+)
 
 /** Resume+replay replaces whatever transcript the phone was showing. */
 internal fun AcpState.startingReplay(): AcpState =

@@ -1,5 +1,7 @@
 package tech.asahiart.luvia.internal
 
+import kotlin.concurrent.atomics.AtomicReference
+import kotlin.concurrent.atomics.ExperimentalAtomicApi
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.Flow
@@ -34,12 +36,20 @@ import tech.asahiart.luvia.ok
 internal class OpenStream(
     val framer: NdjsonFramer,
     private val channel: ByteChannel,
+    private val release: () -> Unit,
 ) {
     fun close() {
+        release()
         framer.close()
         channel.close()
     }
 }
+
+@OptIn(ExperimentalAtomicApi::class)
+private data class TrackedChannels(
+    val closed: Boolean = false,
+    val channels: Set<ByteChannel> = emptySet(),
+)
 
 internal class UnaryMux(
     val channel: ByteChannel,
@@ -76,13 +86,14 @@ internal sealed class LiveUpdate {
     class Failed(val failure: Failure) : LiveUpdate()
 }
 
+@OptIn(ExperimentalAtomicApi::class)
 internal class SessionEngine(
     private val channels: ByteChannelFactory,
     private val authToken: String?,
 ) {
     private val mutex = Mutex()
     private val unarySlots = Array(UNARY_POOL_SIZE) { UnarySlot() }
-    private val active = LinkedHashSet<ByteChannel>()
+    private val active = AtomicReference(TrackedChannels())
     private var sessionName: String? = null
     private var caps: Capabilities? = null
     private var connectionFreshness: ConnectionFreshness = ConnectionFreshness.Offline
@@ -113,9 +124,11 @@ internal class SessionEngine(
             slot.mux?.framer?.close()
             slot.mux = null
         }
-        active.toList().forEach { it.close() }
-        active.clear()
+        drainActive().forEach { it.close() }
     }
+
+    /** Channels still registered, including pooled unary sessions. Test seam. */
+    internal fun activeChannelCount(): Int = active.load().channels.size
 
     suspend fun discover(): Outcome<List<DiscoveredSession>> {
         if (closed) return fail(Failure.Closed())
@@ -397,9 +410,15 @@ internal class SessionEngine(
         if (method !in capabilities().methods) return fail(Failure.CapabilityMissing(method))
         var written = false
         val channel = try {
-            register(channels.open())
+            channels.open()
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             return fail(failureFromChannelOpen(e))
+        }
+        if (!track(channel)) {
+            channel.close()
+            return fail(Failure.Closed())
         }
         val framer = NdjsonFramer(channel)
         return try {
@@ -410,17 +429,18 @@ internal class SessionEngine(
             framer.writeFrame(encodeUhpRequest(UhpRequest(id, method, params, authToken)))
             written = true
             when (val response = decodeUhpResponse(framer.readFrame(), id)) {
-                is UhpResponse.Success -> ok(OpenStream(framer, channel) to response.result)
+                is UhpResponse.Success ->
+                    ok(OpenStream(framer, channel) { untrack(channel) } to response.result)
                 is UhpResponse.Failure -> {
-                    framer.close()
+                    abandon(framer, channel)
                     fail(response.error.toFailure())
                 }
             }
         } catch (e: CancellationException) {
-            framer.close()
+            abandon(framer, channel)
             throw e
         } catch (e: Exception) {
-            framer.close()
+            abandon(framer, channel)
             fail(e.toFailure(method, method in Methods.MUTATIONS, written))
         }
     }
@@ -502,17 +522,22 @@ internal class SessionEngine(
     private suspend fun ensureSlotMux(slot: UnarySlot, session: String): UnaryMux {
         slot.mux?.let { return it }
         val channel = try {
-            register(channels.open())
+            channels.open()
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             throw BridgeOpenException(e.message ?: "channel open failed", e)
+        }
+        if (!track(channel)) {
+            channel.close()
+            throw BridgeOpenException("session closed")
         }
         val framer = NdjsonFramer(channel)
         try {
             framer.writeFrame(encodeOpenRequest(session))
             backendName = decodeOpenResponse(framer.readFrame(), session)
         } catch (e: Exception) {
-            framer.close()
-            mutex.withLock { active -= channel }
+            abandon(framer, channel)
             throw e
         }
         val mux = UnaryMux(channel, framer)
@@ -520,20 +545,26 @@ internal class SessionEngine(
         return mux
     }
 
-    private suspend fun dropSlotMux(slot: UnarySlot) {
+    private fun dropSlotMux(slot: UnarySlot) {
         val current = slot.mux ?: return
         slot.mux = null
+        untrack(current.channel)
         current.framer.close()
-        mutex.withLock { active -= current.channel }
     }
 
 
 
     private suspend fun <T> exchange(block: suspend (NdjsonFramer) -> Outcome<T>): Outcome<T> {
         val channel = try {
-            register(channels.open())
+            channels.open()
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             return fail(failureFromChannelOpen(e))
+        }
+        if (!track(channel)) {
+            channel.close()
+            return fail(Failure.Closed())
         }
         val framer = NdjsonFramer(channel)
         return try {
@@ -549,19 +580,40 @@ internal class SessionEngine(
         } catch (e: Exception) {
             fail(e.toFailure(null, false, false))
         } finally {
+            untrack(channel)
             framer.close()
-            unregister(channel)
         }
     }
 
-    private suspend fun register(channel: ByteChannel): ByteChannel {
-        mutex.withLock { active += channel }
-        return channel
+    private fun track(channel: ByteChannel): Boolean {
+        while (true) {
+            val current = active.load()
+            if (current.closed) return false
+            val next = current.copy(channels = current.channels + channel)
+            if (active.compareAndSet(current, next)) return true
+        }
     }
 
-    private suspend fun unregister(channel: ByteChannel) {
-        mutex.withLock { active -= channel }
-        channel.close()
+    private fun untrack(channel: ByteChannel) {
+        while (true) {
+            val current = active.load()
+            if (channel !in current.channels) return
+            val next = current.copy(channels = current.channels - channel)
+            if (active.compareAndSet(current, next)) return
+        }
+    }
+
+    private fun drainActive(): Set<ByteChannel> {
+        while (true) {
+            val current = active.load()
+            val next = TrackedChannels(closed = true, channels = emptySet())
+            if (active.compareAndSet(current, next)) return current.channels
+        }
+    }
+
+    private fun abandon(framer: NdjsonFramer, channel: ByteChannel) {
+        untrack(channel)
+        framer.close()
     }
 
     private suspend fun allocateId(): String = mutex.withLock {
@@ -591,11 +643,11 @@ internal fun Exception.toFailure(method: String?, mutation: Boolean, written: Bo
             FrameException.Kind.Oversized,
             FrameException.Kind.InvalidUtf8,
             FrameException.Kind.Empty,
-            -> Failure.Frame(message ?: "invalid frame")
+            -> Failure.Frame(message)
         }
         is CodecException -> when (kind) {
-            CodecException.Kind.MismatchedId -> Failure.ProtocolError(message ?: "mismatched id")
-            else -> Failure.ProtocolError(message ?: "invalid envelope")
+            CodecException.Kind.MismatchedId -> Failure.ProtocolError(message)
+            else -> Failure.ProtocolError(message)
         }
         else -> Failure.ProtocolError(message ?: "request failed")
     }

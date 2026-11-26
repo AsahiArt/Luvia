@@ -1,17 +1,24 @@
 package tech.asahiart.luvia
 
+import kotlin.random.Random
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
 import kotlin.test.assertNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withTimeout
+import okio.FileSystem
+import okio.Path.Companion.toPath
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -23,6 +30,9 @@ import kotlinx.serialization.json.put
 import tech.asahiart.luvia.internal.Methods
 import tech.asahiart.luvia.internal.NdjsonFramer
 import tech.asahiart.luvia.internal.uhp.startingReplay
+import tech.asahiart.luvia.thread.AskAction
+import tech.asahiart.luvia.thread.AskOption
+import tech.asahiart.luvia.thread.AskTone
 import tech.asahiart.luvia.thread.threads
 import tech.asahiart.luvia.internal.UhpRequest
 import tech.asahiart.luvia.internal.decodeAcpEvent
@@ -181,8 +191,9 @@ class AcpTest {
         val editCall = assertIs<AcpEvent.ToolCall>(decodeAcpEvent(decodeUhpEvent(edit))).call
         assertEquals("shared/ReconnectPolicy.kt", editCall.path)
         assertEquals("1.2s", editCall.duration)
-        assertTrue(editCall.summary!!.contains("@@ "))
-        assertTrue(editCall.summary!!.contains("+fun reconnect()"))
+        val editSummary = checkNotNull(editCall.summary)
+        assertTrue(editSummary.contains("@@ "))
+        assertTrue(editSummary.contains("+fun reconnect()"))
     }
 
     @Test
@@ -240,6 +251,49 @@ class AcpTest {
         session.close()
     }
 
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun openThreadKeepsHostIdAfterRepairAndAnswerStaysOnThatWorkspace() = runTest {
+        val base = sampleRuntime()
+        assertTrue(base.profile.id != base.profile.hostId)
+        val snap = checkNotNull(base.snapshot)
+        val profile =
+            base.profile.copy(
+                topology =
+                    CachedTopology(
+                        sessionName = snap.sessionName,
+                        serverGeneration = snap.serverGeneration,
+                        eventSequence = snap.eventSequence,
+                        workspaces = snap.workspaces,
+                        agents = snap.agents,
+                        tasks = emptyList(),
+                        capturedAtEpochMs = 1,
+                    ),
+            )
+        val path = FileSystem.SYSTEM_TEMPORARY_DIRECTORY / "luvia-acp-hostid-${Random.nextLong()}.json"
+        val store = HostStore(path.toString(), backgroundScope)
+        val manager = HostManager(store, RepairVault(), backgroundScope)
+        store.upsert(profile)
+        advanceUntilIdle()
+        val registry = HostUhpRegistry(manager, backgroundScope)
+        advanceUntilIdle()
+        val hostId = profile.hostId
+        val workspace = registry.workspace(hostId)
+        workspace.applyRuntime(manager.hosts.value.single())
+        runCurrent()
+        workspace.openAgent("7")
+        runCurrent()
+        val thread = checkNotNull(workspace.openThread())
+        assertEquals(hostId, thread.hostId)
+        val option = AskOption("Yes", AskTone.Primary, AskAction.Prompt("y"))
+        registry.answer(thread, option)
+        runCurrent()
+        assertSame(workspace, registry.workspace(thread.hostId))
+        assertEquals(setOf(hostId), registry.states.value.keys)
+        registry.close()
+        manager.close()
+    }
+
     @Test
     fun resumeReplayStaysIdleAfterAck() = runTest {
         val session =
@@ -261,7 +315,7 @@ class AcpTest {
                 }
             }
         assertEquals(AcpRunState.Ready, state.acp.run)
-        val live = state.threads(runtime.profile.id).first { it.kind == AgentKind.Acp && !it.acpHistory }
+        val live = state.threads(runtime.profile.hostId).first { it.kind == AgentKind.Acp && !it.acpHistory }
         assertEquals("acp:sess_1", live.id)
         assertEquals(AgentStatus.Idle, live.status)
         uhp.close()
@@ -597,6 +651,16 @@ private fun stringArray(values: List<String>): JsonArray =
     buildJsonArray {
         values.forEach { add(JsonPrimitive(it)) }
     }
+
+private class RepairVault : DeviceKeyVault {
+    override fun save(deviceId: String, privateKeyOpenssh: String) {}
+
+    override fun credential(deviceId: String): DeviceCredential? = null
+
+    override fun delete(deviceId: String) {}
+
+    override fun deviceIds(): List<String> = emptyList()
+}
 
 private fun sampleRuntime(
     agent: String? = null,

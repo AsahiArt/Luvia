@@ -481,6 +481,45 @@ class HostManagerTest {
     }
 
     @Test
+    fun closeRunsConnectedHostShutdown() = runTest {
+        val path = FileSystem.SYSTEM_TEMPORARY_DIRECTORY / "luvia-hm-shutdown-${Random.nextLong()}.json"
+        val store = HostStore(path.toString(), backgroundScope)
+        val vault = MemoryVault()
+        val profile = sampleProfile()
+        vault.save(profile.id, "not-a-real-key")
+        var shutdowns = 0
+        val manager =
+            HostManager(store, vault, backgroundScope) { _, _ ->
+                val factory = ScriptedFactory(backgroundScope) { framer -> scriptedBridge(framer) }
+                ProfileConnectResult(
+                    ok(
+                        HostConnection(
+                            ConnectedHost(LuviaClient(factory)) { shutdowns += 1 },
+                            "10.0.0.8",
+                        ),
+                    ),
+                )
+            }
+        store.upsert(profile)
+        advanceUntilIdle()
+        manager.connect(profile.hostId)
+        val reached = manager.awaitCurrentConnect(profile.hostId)
+        runCurrent()
+        assertTrue(reached is Outcome.Ok, reached.toString())
+        assertEquals(0, shutdowns)
+        manager.disconnect(profile.hostId)
+        runCurrent()
+        assertEquals(1, shutdowns)
+        manager.connect(profile.hostId)
+        val reachedAgain = manager.awaitCurrentConnect(profile.hostId)
+        runCurrent()
+        assertTrue(reachedAgain is Outcome.Ok, reachedAgain.toString())
+        manager.close()
+        runCurrent()
+        assertEquals(2, shutdowns)
+    }
+
+    @Test
     fun parseConnectionAddressesSplitsHostList() {
         assertEquals(
             listOf("192.168.1.8", "studio.local"),

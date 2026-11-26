@@ -75,8 +75,9 @@ class ThreadTest {
         assertEquals(AgentStatus.Blocked, thread.status)
         assertEquals("luvia", thread.projectLabel)
         assertEquals("done", thread.summary)
-        assertEquals(AskAction.AcpOption("r1", "b"), thread.ask!!.options[1].action)
-        assertEquals(AskTone.Destructive, thread.ask!!.options[1].tone)
+        val ask = checkNotNull(thread.ask)
+        assertEquals(AskAction.AcpOption("r1", "b"), ask.options[1].action)
+        assertEquals(AskTone.Destructive, ask.options[1].tone)
     }
 
     @Test

@@ -236,14 +236,13 @@ private fun isSimulator(): Boolean {
     return env["SIMULATOR_UDID"] != null || env["SIMULATOR_DEVICE_NAME"] != null
 }
 
-@Suppress("UNCHECKED_CAST")
 private fun applicationSupportDir(): String {
     val paths =
         NSSearchPathForDirectoriesInDomains(
             NSApplicationSupportDirectory,
             NSUserDomainMask,
             true,
-        ) as List<*>
+        )
     return (paths.firstOrNull() as? String) ?: NSHomeDirectory()
 }
 

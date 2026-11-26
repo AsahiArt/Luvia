@@ -407,6 +407,7 @@ private fun scriptDial(
     prove: suspend (String) -> Outcome<String> = { ok(it) },
 ): ScriptDial = ScriptDial(dns, tcp, prove)
 
+@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
 private suspend fun kotlinx.coroutines.test.TestScope.assertTimeout(
     limit: Long,
     dial: ScriptDial,

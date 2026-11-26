@@ -539,8 +539,9 @@ class SessionListTest {
             "% bash\n  • " + "$" + ": ./gradlew :shared:allTests → done\n% grep\n  • Pairing.kt → 2 results\n",
         )
         assertEquals(listOf(ToolTrailKind.Run, ToolTrailKind.Read), preview?.kinds)
-        assertTrue(preview?.label!!.contains("Pairing.kt"))
-        assertFalse(preview.label!!.startsWith("% grep"))
+        val previewLabel = checkNotNull(preview).label
+        assertTrue(previewLabel.contains("Pairing.kt"))
+        assertFalse(previewLabel.startsWith("% grep"))
     }
 
     @Test

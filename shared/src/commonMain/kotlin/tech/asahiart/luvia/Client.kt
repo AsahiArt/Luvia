@@ -40,7 +40,6 @@ import tech.asahiart.luvia.internal.mapWorkspaceListAsSummaries
 import tech.asahiart.luvia.internal.mapWorkspaceOpen
 import tech.asahiart.luvia.internal.wireName
 import tech.asahiart.luvia.internal.withIfRevision
-import tech.asahiart.luvia.internal.optionalBoolean
 
 import tech.asahiart.luvia.internal.mapAcpAgents
 import tech.asahiart.luvia.internal.mapAcpSessionAck
@@ -558,17 +557,11 @@ public class LuviaSession internal constructor(
                 put("token", reg.token)
                 if (reg.environment != null) put("environment", reg.environment)
             }
-        return engine.unary(UhpMethods.PUSH_REGISTER, params, mutation = true) { result ->
-            result.asObjectOrEmpty().optionalBoolean("registered")
-            Unit
-        }
+        return engine.unary(UhpMethods.PUSH_REGISTER, params, mutation = true) { }
     }
 
     public suspend fun unregisterPush(): Outcome<Unit> =
-        engine.unary(UhpMethods.PUSH_UNREGISTER, JsonObject(emptyMap()), mutation = true) { result ->
-            result.asObjectOrEmpty().optionalBoolean("registered")
-            Unit
-        }
+        engine.unary(UhpMethods.PUSH_UNREGISTER, JsonObject(emptyMap()), mutation = true) { }
 
 
     public suspend fun acpAgents(): Outcome<List<AcpAgentKind>> =

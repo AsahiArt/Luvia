@@ -170,8 +170,8 @@ class BusApplyTest {
                     },
                 ),
             )
-        assertIs<BusEvent.TaskPayload>(started)
-        assertEquals("t1", (started as BusEvent.TaskPayload).id)
+        val startedPayload = assertIs<BusEvent.TaskPayload>(started)
+        assertEquals("t1", startedPayload.id)
         val conflict =
             parseBusEvent(
                 UhpEvent(
@@ -197,8 +197,8 @@ class BusApplyTest {
                     },
                 ),
             )
-        assertIs<BusEvent.LeaseChanged>(lease)
-        assertEquals("9", (lease as BusEvent.LeaseChanged).pane)
+        val changed = assertIs<BusEvent.LeaseChanged>(lease)
+        assertEquals("9", changed.pane)
     }
 
     @Test
