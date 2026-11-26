@@ -1,6 +1,7 @@
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::io::{AsRawFd, RawFd};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -24,6 +25,8 @@ const OFFERED_PROTOCOL_VERSION: u64 = 2;
 const MAX_PROMPT_BYTES: usize = 262144;
 const PERMISSION_WAIT: Duration = Duration::from_secs(5);
 const AGENT_EXIT_GRACE: Duration = Duration::from_secs(5);
+/// Bound `initialize` and `session/list` so a hung CLI cannot hold the unary channel.
+const SESSION_LIST_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AgentSpec {
@@ -114,12 +117,57 @@ pub fn handle_agents(id: &str, paths: &Paths, output: &mut impl Write) -> Result
     )
 }
 
+/// Idle timeout for a pipe. `SO_RCVTIMEO` does not apply; `poll(2)` does.
+struct FdTimeout<R> {
+    inner: R,
+    fd: RawFd,
+    timeout: Duration,
+}
+
+impl<R: Read> Read for FdTimeout<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            let mut pfd = libc::pollfd {
+                fd: self.fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let timeout_ms = i32::try_from(self.timeout.as_millis()).unwrap_or(i32::MAX);
+            let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            if rc == 0 {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "idle timeout"));
+            }
+            return self.inner.read(buf);
+        }
+    }
+}
+
 /// Short-lived: spawn → initialize → `session/list` → kill. No phone stream.
 pub fn handle_session_list(
     paths: &Paths,
     id: &str,
     params: &Value,
     output: &mut impl Write,
+) -> Result<()> {
+    handle_session_list_timeout(paths, id, params, output, SESSION_LIST_READ_TIMEOUT)
+}
+
+fn handle_session_list_timeout(
+    paths: &Paths,
+    id: &str,
+    params: &Value,
+    output: &mut impl Write,
+    read_timeout: Duration,
 ) -> Result<()> {
     let listed = match parse_list_params(params) {
         Ok(parsed) => parsed,
@@ -156,14 +204,26 @@ pub fn handle_session_list(
         Ok(spawned) => spawned,
         Err(error) => return write_error(output, id, &error),
     };
-    let mut spawned = spawned;
-    let init = initialize(&mut spawned.agent_in, &mut spawned.agent_out);
+    let SpawnedAgent {
+        mut child,
+        mut agent_in,
+        agent_out,
+        stderr_tail,
+    } = spawned;
+    let stdout = agent_out.into_inner();
+    let fd = stdout.as_raw_fd();
+    let mut agent_out = BufReader::new(FdTimeout {
+        inner: stdout,
+        fd,
+        timeout: read_timeout,
+    });
+    let init = initialize(&mut agent_in, &mut agent_out);
     let (initialize, protocol_version) = match init {
         Ok(ready) => ready,
-        Err(error) => return finish_agent_error(output, id, &mut spawned, error),
+        Err(error) => return finish_agent_error(output, id, &mut child, &stderr_tail, error),
     };
     if !supports_list(&initialize, protocol_version) {
-        spawned.child.kill_wait();
+        child.kill_wait();
         return write_error(
             output,
             id,
@@ -173,16 +233,16 @@ pub fn handle_session_list(
             ),
         );
     }
-    let listed_result = session_list(&mut spawned.agent_in, &mut spawned.agent_out, &listed);
+    let listed_result = session_list(&mut agent_in, &mut agent_out, &listed);
     let result = match listed_result {
         Ok(result) => result,
-        Err(error) => return finish_agent_error(output, id, &mut spawned, error),
+        Err(error) => return finish_agent_error(output, id, &mut child, &stderr_tail, error),
     };
     let payload = match map_session_list(&spec.id, protocol_version, &result) {
         Ok(payload) => payload,
-        Err(error) => return finish_agent_error(output, id, &mut spawned, error),
+        Err(error) => return finish_agent_error(output, id, &mut child, &stderr_tail, error),
     };
-    spawned.child.kill_wait();
+    child.kill_wait();
     write_json_frame(
         output,
         &json!({
@@ -858,14 +918,14 @@ fn spawn_agent(spec: &AgentSpec, cwd: Option<&Path>) -> Result<SpawnedAgent> {
 fn finish_agent_error(
     output: &mut impl Write,
     id: &str,
-    spawned: &mut SpawnedAgent,
+    child: &mut ChildGuard,
+    stderr_tail: &Option<Arc<Mutex<Vec<String>>>>,
     error: Error,
 ) -> Result<()> {
-    spawned.child.kill_wait();
+    child.kill_wait();
     std::thread::sleep(Duration::from_millis(50));
     let mut message = error.message;
-    if let Some(tail) = spawned
-        .stderr_tail
+    if let Some(tail) = stderr_tail
         .as_ref()
         .and_then(|tail| tail.lock().ok().map(|lines| lines.join("\n")))
     {
@@ -2375,6 +2435,37 @@ printf '%s\n' "$line" >> "$log"
         assert_eq!(value["error"]["code"], "acp_unsupported");
         let rpc = read_log(&log);
         assert!(!rpc.contains("session/list"), "{rpc}");
+    }
+
+    #[test]
+    fn session_list_hung_agent_is_killed_and_returns_acp_error() {
+        let (dir, paths) = test_paths();
+        let log = install_script(
+            dir.path(),
+            &paths,
+            r#"#!/bin/sh
+log="$1"
+echo $$ > "$log"
+exec sleep 60
+"#,
+        );
+        let started = Instant::now();
+        let mut output = Vec::new();
+        handle_session_list_timeout(
+            &paths,
+            "list",
+            &json!({"agent": "fake"}),
+            &mut output,
+            Duration::from_millis(200),
+        )
+        .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let value: Value = serde_json::from_slice(strip_lf(&output)).unwrap();
+        assert_eq!(value["error"]["code"], "acp_error");
+        let message = value["error"]["message"].as_str().unwrap();
+        assert!(message.contains("idle timeout"), "{message}");
+        let pid: i32 = read_log(&log).trim().parse().unwrap();
+        assert_ne!(unsafe { libc::kill(pid, 0) }, 0);
     }
 
     #[test]

@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -285,6 +286,54 @@ pub fn save_grant(paths: &Paths, grant: &Grant) -> Result<()> {
         grants.push(grant.clone());
     }
     write_grants(paths, &grants)
+}
+
+/// Set `push` for `grant_id` while the grants lock is held.
+/// An existing record keeps every field except `push`. If the grant was
+/// already revoked/deleted, this is a no-op so a live session cannot resurrect
+/// a revoked device record.
+pub fn update_push_registration(
+    paths: &Paths,
+    grant_id: &str,
+    push: Option<PushRegistration>,
+) -> Result<()> {
+    validate_device_id(grant_id)?;
+    paths.ensure_host_dirs()?;
+    let _lock = LockFile::exclusive(&paths.lock_path)?;
+    let mut grants = read_grants(paths)?;
+    let Some(slot) = grants.iter_mut().find(|item| item.id == grant_id) else {
+        return Ok(());
+    };
+    if slot.push != push {
+        slot.push = push;
+        write_grants(paths, &grants)?;
+    }
+    Ok(())
+}
+
+/// Drop every push registration whose token is in `gone`, in one locked write.
+pub fn clear_gone_push_tokens(paths: &Paths, gone: &HashSet<String>) -> Result<()> {
+    if gone.is_empty() {
+        return Ok(());
+    }
+    paths.ensure_host_dirs()?;
+    let _lock = LockFile::exclusive(&paths.lock_path)?;
+    let mut grants = read_grants(paths)?;
+    let mut changed = false;
+    for grant in &mut grants {
+        let matches = grant
+            .push
+            .as_ref()
+            .is_some_and(|registration| gone.contains(&registration.token));
+        if matches {
+            grant.push = None;
+            changed = true;
+        }
+    }
+    if changed {
+        write_grants(paths, &grants)?;
+    }
+    Ok(())
 }
 
 /// Drop a grant record and leave `authorized_keys` untouched.

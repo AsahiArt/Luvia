@@ -3,7 +3,7 @@ use std::io::BufReader;
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -22,6 +22,8 @@ static STOP: AtomicBool = AtomicBool::new(false);
 
 const BACKOFF_MIN: Duration = Duration::from_secs(2);
 const BACKOFF_MAX: Duration = Duration::from_secs(60);
+/// Re-mint before [`uhp::TOKEN_TTL_S`] (3600s). 2700s leaves a 15 minute margin.
+const TOKEN_RENEW_AFTER: Duration = Duration::from_secs(uhp::TOKEN_TTL_S * 3 / 4);
 
 pub fn run(paths: &Paths, interval_secs: u64) -> Result<()> {
     install_stop_handlers();
@@ -31,28 +33,36 @@ pub fn run(paths: &Paths, interval_secs: u64) -> Result<()> {
     while !stopped() {
         if let Some(session) = luvus_session(paths) {
             match watch_luvus(paths, &session) {
-                Ok(()) => backoff = BACKOFF_MIN,
+                Ok(WatchExit::RenewTokens | WatchExit::Stopped) => {
+                    backoff = BACKOFF_MIN;
+                }
+                Ok(WatchExit::Reconnect) => {
+                    backoff = BACKOFF_MIN;
+                    if !stopped() && luvus_session(paths).is_some() {
+                        sleep_interruptible(BACKOFF_MIN);
+                    }
+                }
                 Err(error) => {
                     eprintln!(
                         "luvia-host watch: Luvus disconnected ({}); backing off {}s",
                         error.message,
                         backoff.as_secs()
                     );
+                    if stopped() {
+                        break;
+                    }
+                    if luvus_session(paths).is_some() {
+                        sleep_interruptible(backoff);
+                        backoff = capped_backoff(backoff);
+                    }
                 }
-            }
-            if stopped() {
-                break;
-            }
-            if luvus_session(paths).is_some() {
-                sleep_interruptible(backoff);
-                backoff = capped_backoff(backoff);
             }
             continue;
         }
-        if herdr_on_path() {
+        if let Some(bin) = crate::herdr::resolve_bin() {
             backoff = BACKOFF_MIN;
             eprintln!("luvia-host watch: Luvus not running; polling herdr agent list");
-            watch_herdr(paths, interval)?;
+            watch_herdr(paths, interval, &bin)?;
             continue;
         }
         eprintln!(
@@ -66,9 +76,24 @@ pub fn run(paths: &Paths, interval_secs: u64) -> Result<()> {
     Ok(())
 }
 
-fn watch_luvus(paths: &Paths, session: &DiscoveredSession) -> Result<()> {
-    let session_token =
-        uhp::mint_token(&session.address, session.evidence, Role::session_scopes())?;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum WatchExit {
+    RenewTokens,
+    Reconnect,
+    Stopped,
+}
+
+fn watch_luvus(paths: &Paths, session: &DiscoveredSession) -> Result<WatchExit> {
+    let caps = uhp::fetch_capabilities(&session.address, session.evidence)?;
+    let session_token = if caps.needs_session_token() {
+        Some(uhp::mint_token(
+            &session.address,
+            session.evidence,
+            Role::session_scopes(),
+        )?)
+    } else {
+        None
+    };
     let action_token = match uhp::mint_token(
         &session.address,
         session.evidence,
@@ -76,12 +101,16 @@ fn watch_luvus(paths: &Paths, session: &DiscoveredSession) -> Result<()> {
     ) {
         Ok(token) => token,
         Err(error) => {
-            let _ = uhp::revoke_token(&session.address, session.evidence, &session_token.id);
+            if let Some(session_token) = &session_token {
+                let _ = uhp::revoke_token(&session.address, session.evidence, &session_token.id);
+            }
             return Err(error);
         }
     };
-    let outcome = watch_luvus_with_tokens(paths, session, &session_token, &action_token);
-    let _ = uhp::revoke_token(&session.address, session.evidence, &session_token.id);
+    let outcome = watch_luvus_with_tokens(paths, session, session_token.as_ref(), &action_token);
+    if let Some(session_token) = &session_token {
+        let _ = uhp::revoke_token(&session.address, session.evidence, &session_token.id);
+    }
     let _ = uhp::revoke_token(&session.address, session.evidence, &action_token.id);
     outcome
 }
@@ -89,22 +118,29 @@ fn watch_luvus(paths: &Paths, session: &DiscoveredSession) -> Result<()> {
 fn watch_luvus_with_tokens(
     paths: &Paths,
     session: &DiscoveredSession,
-    session_token: &MintedToken,
+    session_token: Option<&MintedToken>,
     action_token: &MintedToken,
-) -> Result<()> {
-    let mut statuses = seed_statuses(session, session_token, action_token);
+) -> Result<WatchExit> {
+    let stream_secret = session_token
+        .map(|token| token.secret.as_str())
+        .unwrap_or(action_token.secret.as_str());
+    let mut statuses = seed_statuses(session, stream_secret, action_token);
     let request = json!({
         "id": "luvia-watch-subscribe",
         "method": "events.subscribe",
         "params": {},
-        "auth": session_token.secret,
+        "auth": stream_secret,
     });
     let payload = serde_json::to_vec(&request)?;
     let stream = uhp::open_request_stream(&session.address, session.evidence, &payload)?;
     let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
     let mut reader = BufReader::new(stream);
     let mut saw_ack = false;
+    let started = Instant::now();
     while !stopped() {
+        if started.elapsed() >= TOKEN_RENEW_AFTER {
+            return Ok(WatchExit::RenewTokens);
+        }
         match frames::read_frame(&mut reader) {
             Ok(frame) => {
                 let payload = strip_lf(&frame);
@@ -124,16 +160,16 @@ fn watch_luvus_with_tokens(
                     continue;
                 }
                 if value.get("event").and_then(Value::as_str) == Some("events.resync_required") {
-                    return Ok(());
+                    return Ok(WatchExit::Reconnect);
                 }
                 handle_bus_event(paths, session, action_token, &mut statuses, &value);
             }
             Err(FrameError::Timeout) => continue,
-            Err(FrameError::Eof) | Err(FrameError::MissingLf) => return Ok(()),
+            Err(FrameError::Eof) | Err(FrameError::MissingLf) => return Ok(WatchExit::Reconnect),
             Err(error) => return Err(error.into_error("events")),
         }
     }
-    Ok(())
+    Ok(WatchExit::Stopped)
 }
 
 fn handle_bus_event(
@@ -165,13 +201,13 @@ fn handle_bus_event(
 
 fn seed_statuses(
     session: &DiscoveredSession,
-    session_token: &MintedToken,
+    snapshot_token: &str,
     action_token: &MintedToken,
 ) -> HashMap<String, String> {
     if let Ok(snapshot) = unary(
         &session.address,
         session.evidence,
-        &session_token.secret,
+        snapshot_token,
         "session.snapshot",
         json!({}),
     ) {
@@ -204,14 +240,14 @@ fn tasks_all_done(session: &DiscoveredSession, action_token: &MintedToken) -> Op
     all_tasks_done(task_values(&value))
 }
 
-fn watch_herdr(paths: &Paths, interval: Duration) -> Result<()> {
+fn watch_herdr(paths: &Paths, interval: Duration, bin: &Path) -> Result<()> {
     let mut prev: HashMap<String, String> = HashMap::new();
     let mut seeded = false;
     while !stopped() {
         if luvus_session(paths).is_some() {
             return Ok(());
         }
-        match herdr_agent_statuses() {
+        match herdr_agent_statuses(bin) {
             Ok(map) => {
                 if seeded {
                     let newly_blocked = map.iter().any(|(id, status)| {
@@ -237,8 +273,8 @@ fn watch_herdr(paths: &Paths, interval: Duration) -> Result<()> {
     Ok(())
 }
 
-fn herdr_agent_statuses() -> Result<HashMap<String, String>> {
-    let output = Command::new("herdr")
+fn herdr_agent_statuses(bin: &Path) -> Result<HashMap<String, String>> {
+    let output = Command::new(bin)
         .args(["agent", "list"])
         .output()
         .map_err(|error| Error::new("backend_error", error.to_string()))?;
@@ -389,16 +425,6 @@ fn luvus_session(paths: &Paths) -> Option<DiscoveredSession> {
                 .into_iter()
                 .find(|session| session.backend == Backend::Luvus)
         })
-}
-
-fn herdr_on_path() -> bool {
-    let Some(path) = std::env::var_os("PATH") else {
-        return false;
-    };
-    std::env::split_paths(&path).any(|dir| {
-        let candidate = dir.join("herdr");
-        candidate.is_file()
-    })
 }
 
 fn capped_backoff(current: Duration) -> Duration {

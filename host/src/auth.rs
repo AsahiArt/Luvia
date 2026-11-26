@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::io::{BufRead, Write};
 use std::sync::Mutex;
 
@@ -25,8 +25,33 @@ const INPUT_METHODS: &[&str] = &[
     "terminal.backend.control",
 ];
 
-static USED_NONCES: std::sync::LazyLock<Mutex<HashSet<[u8; 32]>>> =
-    std::sync::LazyLock::new(|| Mutex::new(HashSet::new()));
+const MAX_USED_NONCES: usize = 4096;
+
+#[derive(Default)]
+struct UsedNonces {
+    order: VecDeque<[u8; 32]>,
+    set: HashSet<[u8; 32]>,
+}
+
+impl UsedNonces {
+    /// Record `nonce` unless it is already present. Evicts the oldest entry
+    /// once the set would exceed [`MAX_USED_NONCES`].
+    fn insert_new(&mut self, nonce: [u8; 32]) -> bool {
+        if !self.set.insert(nonce) {
+            return false;
+        }
+        self.order.push_back(nonce);
+        if self.order.len() > MAX_USED_NONCES {
+            if let Some(evicted) = self.order.pop_front() {
+                self.set.remove(&evicted);
+            }
+        }
+        true
+    }
+}
+
+static USED_NONCES: std::sync::LazyLock<Mutex<UsedNonces>> =
+    std::sync::LazyLock::new(|| Mutex::new(UsedNonces::default()));
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Hello {
@@ -337,7 +362,7 @@ fn consume_nonce(nonce: [u8; 32]) -> Result<()> {
     let mut used = USED_NONCES
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    if !used.insert(nonce) {
+    if !used.insert_new(nonce) {
         return Err(Error::new("replay", "nonce replay rejected"));
     }
     Ok(())
@@ -535,6 +560,28 @@ mod tests {
         let err = accept_prove(&paths, &host_id, &nonce, &grant.id, &sig).unwrap_err();
         assert_eq!(err.code, "replay");
         assert!(err.message.contains("replay"));
+    }
+
+    #[test]
+    fn used_nonces_evict_the_oldest_at_the_cap() {
+        let mut used = UsedNonces::default();
+        let first = [1u8; 32];
+        assert!(used.insert_new(first));
+        assert!(!used.insert_new(first));
+        for index in 1..MAX_USED_NONCES {
+            let mut nonce = [0u8; 32];
+            nonce[..8].copy_from_slice(&(index as u64).to_le_bytes());
+            assert!(used.insert_new(nonce));
+        }
+        assert_eq!(used.set.len(), MAX_USED_NONCES);
+        assert_eq!(used.order.len(), MAX_USED_NONCES);
+        assert!(used.set.contains(&first));
+        assert!(used.insert_new([9u8; 32]));
+        assert_eq!(used.set.len(), MAX_USED_NONCES);
+        assert!(!used.set.contains(&first));
+        assert!(used.insert_new(first));
+        assert!(used.set.contains(&first));
+        assert_eq!(used.set.len(), MAX_USED_NONCES);
     }
 
     #[test]

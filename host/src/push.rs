@@ -210,27 +210,21 @@ pub fn register(paths: &Paths, grant: &Grant, params: &Value) -> Result<Value> {
         }
     };
     let updated_at = unix_now();
-    let mut stored = match grant::load_grant(paths, &grant.id) {
-        Ok(stored) => stored,
-        Err(_) => grant.clone(),
-    };
-    stored.push = Some(PushRegistration {
-        kind: kind.to_string(),
-        token: token.to_string(),
-        environment,
-        updated_at,
-    });
-    grant::save_grant(paths, &stored)?;
+    grant::update_push_registration(
+        paths,
+        &grant.id,
+        Some(PushRegistration {
+            kind: kind.to_string(),
+            token: token.to_string(),
+            environment,
+            updated_at,
+        }),
+    )?;
     Ok(json!({ "registered": true }))
 }
 
 pub fn unregister(paths: &Paths, grant: &Grant) -> Result<Value> {
-    let mut stored = match grant::load_grant(paths, &grant.id) {
-        Ok(stored) => stored,
-        Err(_) => grant.clone(),
-    };
-    stored.push = None;
-    grant::save_grant(paths, &stored)?;
+    grant::update_push_registration(paths, &grant.id, None)?;
     Ok(json!({ "registered": false }))
 }
 
@@ -355,20 +349,7 @@ fn wake_inner(paths: &Paths, wake: WakeKind, count: u32) -> Result<()> {
 }
 
 fn remove_gone_tokens(paths: &Paths, gone: &HashSet<String>) {
-    if gone.is_empty() {
-        return;
-    }
-    if let Ok(grants) = grant::list_grants(paths) {
-        for mut grant in grants {
-            let Some(registration) = grant.push.as_ref() else {
-                continue;
-            };
-            if gone.contains(&registration.token) {
-                grant.push = None;
-                let _ = grant::save_grant(paths, &grant);
-            }
-        }
-    }
+    let _ = grant::clear_gone_push_tokens(paths, gone);
 }
 
 pub fn host_id() -> String {
@@ -636,6 +617,15 @@ mod tests {
     }
 
     #[test]
+    fn push_register_does_not_resurrect_a_revoked_grant() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(dir.path());
+        let grant = grant();
+        register(&paths, &grant, &json!({"kind": "fcm", "token": "tok"})).unwrap();
+        assert!(grant::load_grant(&paths, &grant.id).is_err());
+    }
+
+    #[test]
     fn push_capabilities_only_when_relay_json_exists() {
         let dir = tempfile::tempdir().unwrap();
         let paths = test_paths(dir.path());
@@ -717,6 +707,60 @@ mod tests {
         gone.insert("gone-token".into());
         remove_gone_tokens(&paths, &gone);
         assert!(grant::load_grant(&paths, &grant.id).unwrap().push.is_none());
+    }
+
+    #[test]
+    fn push_wake_clears_every_gone_token_in_one_update() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(dir.path());
+        let mut gone_a = grant();
+        gone_a.push = Some(PushRegistration {
+            kind: "fcm".into(),
+            token: "gone-a".into(),
+            environment: None,
+            updated_at: 1,
+        });
+        let mut gone_b = grant();
+        gone_b.id = "cd".repeat(16);
+        gone_b.name = "other".into();
+        gone_b.push = Some(PushRegistration {
+            kind: "apns".into(),
+            token: "gone-b".into(),
+            environment: None,
+            updated_at: 1,
+        });
+        let mut live = grant();
+        live.id = "ef".repeat(16);
+        live.name = "live".into();
+        live.push = Some(PushRegistration {
+            kind: "unifiedpush".into(),
+            token: "keep-me".into(),
+            environment: None,
+            updated_at: 1,
+        });
+        grant::save_grant(&paths, &gone_a).unwrap();
+        grant::save_grant(&paths, &gone_b).unwrap();
+        grant::save_grant(&paths, &live).unwrap();
+        let mut gone = HashSet::new();
+        gone.insert("gone-a".into());
+        gone.insert("gone-b".into());
+        remove_gone_tokens(&paths, &gone);
+        assert!(grant::load_grant(&paths, &gone_a.id)
+            .unwrap()
+            .push
+            .is_none());
+        assert!(grant::load_grant(&paths, &gone_b.id)
+            .unwrap()
+            .push
+            .is_none());
+        assert_eq!(
+            grant::load_grant(&paths, &live.id)
+                .unwrap()
+                .push
+                .unwrap()
+                .token,
+            "keep-me"
+        );
     }
 
     #[test]

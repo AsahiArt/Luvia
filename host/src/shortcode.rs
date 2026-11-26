@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::FromRawFd;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -28,6 +28,7 @@ pub const MAX_SHORT_TTL_SECS: u64 = 120;
 pub const DEFAULT_SHORT_REDEEM_PORT: u16 = 8741;
 const MAX_ATTEMPTS: u8 = 5;
 const REDEEM_PATH: &str = "/pair/redeem";
+const MAX_ACTIVE_REDEEMS: usize = 8;
 const MAX_BODY: usize = 2048;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -448,6 +449,7 @@ fn spawn_server(
     allow_loopback: bool,
 ) -> RedeemServer {
     let shutdown = Arc::new(AtomicBool::new(false));
+    let active = Arc::new(AtomicUsize::new(0));
     let policy = PeerPolicy {
         advertised: advertised.to_vec(),
         allow_loopback,
@@ -457,9 +459,10 @@ fn spawn_server(
         let shutdown = shutdown.clone();
         let table = table.clone();
         let policy = policy.clone();
+        let active = active.clone();
         let handle = thread::Builder::new()
             .name("luvia-redeem".into())
-            .spawn(move || accept_loop(listener, shutdown, table, policy))
+            .spawn(move || accept_loop(listener, shutdown, table, policy, active))
             .expect("spawn redeem listener");
         threads.push(handle);
     }
@@ -475,12 +478,13 @@ fn accept_loop(
     shutdown: Arc<AtomicBool>,
     table: Arc<Mutex<TicketTable>>,
     policy: PeerPolicy,
+    active: Arc<AtomicUsize>,
 ) {
     while !shutdown.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok((stream, _)) => {
                 let _ = stream.set_nonblocking(false);
-                handle_client(stream, &table, &policy);
+                spawn_redeem_handler(stream, &table, &policy, &active);
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(30));
@@ -489,6 +493,51 @@ fn accept_loop(
             Err(_) => break,
         }
     }
+}
+
+struct RedeemSlot(Arc<AtomicUsize>);
+
+impl Drop for RedeemSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn try_acquire_redeem_slot(active: &Arc<AtomicUsize>) -> Option<RedeemSlot> {
+    let mut current = active.load(Ordering::SeqCst);
+    loop {
+        if current >= MAX_ACTIVE_REDEEMS {
+            return None;
+        }
+        match active.compare_exchange(current, current + 1, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return Some(RedeemSlot(Arc::clone(active))),
+            Err(observed) => current = observed,
+        }
+    }
+}
+
+/// Handle one accepted stream off the accept thread. A slow client occupies
+/// one of [`MAX_ACTIVE_REDEEMS`] slots; further connections are dropped so
+/// the listener keeps accepting.
+fn spawn_redeem_handler(
+    stream: TcpStream,
+    table: &Arc<Mutex<TicketTable>>,
+    policy: &PeerPolicy,
+    active: &Arc<AtomicUsize>,
+) {
+    let Some(slot) = try_acquire_redeem_slot(active) else {
+        drop(stream);
+        return;
+    };
+    let table = Arc::clone(table);
+    let policy = policy.clone();
+    // On spawn failure the closure is dropped, which releases `slot`.
+    let _ = thread::Builder::new()
+        .name("luvia-redeem-conn".into())
+        .spawn(move || {
+            let _slot = slot;
+            handle_client(stream, &table, &policy);
+        });
 }
 
 #[derive(Deserialize)]
