@@ -1,3 +1,4 @@
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -10,6 +11,7 @@ use axum::routing::{get, post};
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use subtle::ConstantTimeEq;
 use tokio::sync::Mutex;
 
 pub const APNS_JWT_TTL: Duration = Duration::from_secs(50 * 60);
@@ -223,7 +225,13 @@ fn authorized(keys: &[String], headers: &HeaderMap) -> bool {
     else {
         return false;
     };
-    keys.iter().any(|key| key == provided)
+    let provided = provided.as_bytes();
+    // Compare every configured key. `ct_eq` does not stop at the first
+    // differing byte, and folding with `|` does not stop at the first match.
+    let matched = keys.iter().fold(subtle::Choice::from(0u8), |acc, key| {
+        acc | key.as_bytes().ct_eq(provided)
+    });
+    bool::from(matched)
 }
 
 pub fn validate_wake_request(request: &WakeRequest) -> Result<(), String> {
@@ -253,8 +261,100 @@ pub fn validate_wake_request(request: &WakeRequest) -> Result<(), String> {
         {
             return Err("environment must be sandbox or production".into());
         }
+        if target.kind == "unifiedpush" {
+            validate_unifiedpush_token(&target.token)?;
+        }
     }
     Ok(())
+}
+
+fn validate_unifiedpush_token(token: &str) -> Result<url::Url, String> {
+    let url =
+        url::Url::parse(token).map_err(|_| "unifiedpush token must be an https URL".to_string())?;
+    if url.scheme() != "https" {
+        return Err("unifiedpush token must be an https URL".into());
+    }
+    if url.host_str().is_none_or(str::is_empty) {
+        return Err("unifiedpush token must include a host".into());
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("unifiedpush token must not include user info".into());
+    }
+    Ok(url)
+}
+
+fn unifiedpush_host_blocked(host: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    host.is_empty()
+        || host == "localhost"
+        || host.ends_with(".localhost")
+        || host == "local"
+        || host.ends_with(".local")
+}
+
+fn unifiedpush_ip_blocked(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => ipv4_blocked(ip),
+        IpAddr::V6(ip) => {
+            if let Some(embedded) = ipv6_embedded_ipv4(ip) {
+                return ipv4_blocked(embedded);
+            }
+            let segments = ip.segments();
+            let is_benchmarking = segments[0] == 0x0002 && segments[1] == 0x0000;
+            let is_documentation = segments[0] == 0x2001 && segments[1] == 0x0db8;
+            let is_local_nat64 = segments[..3] == [0x0064, 0xff9b, 0x0001];
+            ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+                || ip.is_unicast_link_local()
+                || ip.is_unique_local()
+                || is_benchmarking
+                || is_documentation
+                || is_local_nat64
+        }
+    }
+}
+
+/// Extract embedded IPv4 from `::ffff:0:0/96` (mapped), `::/96` (compatible,
+/// excluding `::` and `::1`), `64:ff9b::/96` (well-known NAT64), and
+/// `2002::/16` (6to4). Local-use NAT64 `64:ff9b:1::/48` (RFC 8215) is not
+/// globally routable and is blocked unconditionally in [`unifiedpush_ip_blocked`].
+fn ipv6_embedded_ipv4(ip: std::net::Ipv6Addr) -> Option<Ipv4Addr> {
+    if let Some(mapped) = ip.to_ipv4_mapped() {
+        return Some(mapped);
+    }
+    let segs = ip.segments();
+    let octets = ip.octets();
+    if segs[..6] == [0, 0, 0, 0, 0, 0] && !ip.is_unspecified() && !ip.is_loopback() {
+        return Some(Ipv4Addr::new(
+            octets[12], octets[13], octets[14], octets[15],
+        ));
+    }
+    if segs[..6] == [0x0064, 0xff9b, 0, 0, 0, 0] {
+        return Some(Ipv4Addr::new(
+            octets[12], octets[13], octets[14], octets[15],
+        ));
+    }
+    if segs[0] == 0x2002 {
+        return Some(Ipv4Addr::new(octets[2], octets[3], octets[4], octets[5]));
+    }
+    None
+}
+
+fn ipv4_blocked(ip: Ipv4Addr) -> bool {
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || ip.is_broadcast()
+        || ipv4_cgnat(ip)
+}
+
+/// Shared address space, RFC 6598 `100.64.0.0/10`.
+fn ipv4_cgnat(ip: Ipv4Addr) -> bool {
+    let [first, second, _, _] = ip.octets();
+    first == 100 && (second & 0xc0) == 0x40
 }
 
 pub fn apns_payload(wake: &str, host: &str, count: u32) -> Value {
@@ -381,18 +481,59 @@ pub fn encode_apns_jwt(apns: &ApnsConfig, iat: u64) -> Result<String, String> {
 }
 
 async fn send_unifiedpush(
-    state: &AppState,
+    _state: &AppState,
     request: &WakeRequest,
     target: &WakeTarget,
 ) -> Result<SendResult, String> {
+    let url = match validate_unifiedpush_token(&target.token) {
+        Ok(url) => url,
+        Err(reason) => return Ok(SendResult::Rejected(reason)),
+    };
+    let parsed_host = url
+        .host()
+        .ok_or_else(|| "unifiedpush token must include a host".to_string())?;
+    let port = url.port_or_known_default().unwrap_or(443);
+    let mut builder = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy();
+    match parsed_host {
+        url::Host::Ipv4(ip) => {
+            if unifiedpush_ip_blocked(IpAddr::V4(ip)) {
+                return Ok(SendResult::Rejected("unifiedpush_blocked_address".into()));
+            }
+        }
+        url::Host::Ipv6(ip) => {
+            if unifiedpush_ip_blocked(IpAddr::V6(ip)) {
+                return Ok(SendResult::Rejected("unifiedpush_blocked_address".into()));
+            }
+        }
+        url::Host::Domain(domain) => {
+            if unifiedpush_host_blocked(domain) {
+                return Ok(SendResult::Rejected("unifiedpush_blocked_host".into()));
+            }
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((domain, port))
+                .await
+                .map_err(|error| format!("unifiedpush resolve: {error}"))?
+                .collect();
+            if addrs.is_empty() {
+                return Ok(SendResult::Rejected("unifiedpush_unresolved".into()));
+            }
+            if addrs.iter().any(|addr| unifiedpush_ip_blocked(addr.ip())) {
+                return Ok(SendResult::Rejected("unifiedpush_blocked_address".into()));
+            }
+            // Pin the addresses we just checked so reqwest cannot resolve the name again.
+            builder = builder.resolve_to_addrs(domain, &addrs);
+        }
+    }
+    let http = builder.build().map_err(|error| error.to_string())?;
     let body = json!({
         "wake": request.wake,
         "host": request.host,
         "count": request.count,
     });
-    let response = state
-        .http
-        .post(&target.token)
+    let response = http
+        .post(url)
         .header("TTL", "600")
         .header("Urgency", "high")
         .json(&body)
@@ -654,5 +795,172 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn authorized_matches_full_bearer_keys_only() {
+        let keys = vec!["secret".to_string(), "other-key".to_string()];
+        let mut headers = HeaderMap::new();
+        assert!(!authorized(&keys, &headers));
+
+        headers.insert(header::AUTHORIZATION, "Bearer nope".parse().unwrap());
+        assert!(!authorized(&keys, &headers));
+        headers.insert(header::AUTHORIZATION, "Bearer secre".parse().unwrap());
+        assert!(!authorized(&keys, &headers));
+        headers.insert(
+            header::AUTHORIZATION,
+            "Bearer secret-extra".parse().unwrap(),
+        );
+        assert!(!authorized(&keys, &headers));
+        headers.insert(header::AUTHORIZATION, "Basic secret".parse().unwrap());
+        assert!(!authorized(&keys, &headers));
+        headers.insert(header::AUTHORIZATION, "bearer other-key".parse().unwrap());
+        assert!(authorized(&keys, &headers));
+        headers.insert(header::AUTHORIZATION, "Bearer secret".parse().unwrap());
+        assert!(authorized(&keys, &headers));
+        assert!(!authorized(&[], &headers));
+    }
+
+    fn unifiedpush_request(token: &str) -> WakeRequest {
+        serde_json::from_value(json!({
+            "targets": [{ "kind": "unifiedpush", "token": token }],
+            "wake": "permission",
+            "count": 1,
+            "host": "a1b2c3d4",
+            "sent_at": 1726500000
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn unifiedpush_token_must_be_https_with_host_and_no_userinfo() {
+        assert!(
+            validate_wake_request(&unifiedpush_request("https://push.example.com/up/abc")).is_ok()
+        );
+        // Name and address blocking happens at send time, not in the shape check.
+        assert!(validate_wake_request(&unifiedpush_request("https://localhost/push")).is_ok());
+
+        let http = validate_wake_request(&unifiedpush_request("http://push.example.com/up"));
+        assert!(http.unwrap_err().contains("https"));
+
+        let userinfo =
+            validate_wake_request(&unifiedpush_request("https://user:pw@push.example.com/up"));
+        assert!(userinfo.unwrap_err().contains("user info"));
+
+        // `https://` is an empty host. (`https:///push` is normalized to host `push`.)
+        let missing_host = validate_wake_request(&unifiedpush_request("https://"));
+        assert!(missing_host.unwrap_err().contains("https"));
+        assert!(validate_wake_request(&unifiedpush_request("not a url")).is_err());
+    }
+
+    #[test]
+    fn unifiedpush_blocks_local_names_and_nonpublic_addresses() {
+        assert!(unifiedpush_host_blocked("localhost"));
+        assert!(unifiedpush_host_blocked("LocalHost."));
+        assert!(unifiedpush_host_blocked("foo.localhost"));
+        assert!(unifiedpush_host_blocked("printer.local"));
+        assert!(unifiedpush_host_blocked("Foo.LOCAL."));
+        assert!(unifiedpush_host_blocked("local"));
+        assert!(!unifiedpush_host_blocked("push.example.com"));
+        assert!(!unifiedpush_host_blocked("localhost.example.com"));
+        assert!(!unifiedpush_host_blocked("local.example.com"));
+
+        for blocked in [
+            "127.0.0.1",
+            "127.0.0.2",
+            "10.1.2.3",
+            "192.168.0.1",
+            "172.16.0.1",
+            "172.31.255.255",
+            "169.254.169.254",
+            "100.64.0.1",
+            "100.127.255.255",
+            "0.0.0.0",
+            "224.0.0.1",
+            "255.255.255.255",
+            "::1",
+            "::",
+            "fe80::1",
+            "fc00::1",
+            "fd12:3456::1",
+            "::ffff:127.0.0.1",
+            "::ffff:10.0.0.1",
+            "::ffff:192.168.1.1",
+            "::ffff:169.254.169.254",
+            "::ffff:100.64.1.1",
+            "::ffff:0.0.0.0",
+            "::ffff:224.0.0.1",
+            "::7f00:1",
+            "64:ff9b::a9fe:a9fe",
+            "64:ff9b:1::a00:1",
+            "64:ff9b:1:a9fe:0:a9fe:808:808",
+            "2002:7f00:1::",
+            "2002:a9fe:a9fe::",
+            "2001:db8::1",
+        ] {
+            let ip: IpAddr = blocked.parse().unwrap();
+            assert!(unifiedpush_ip_blocked(ip), "{blocked} should be blocked");
+        }
+        for allowed in [
+            "1.1.1.1",
+            "8.8.8.8",
+            "100.128.0.1",
+            "172.32.0.1",
+            "2606:4700:4700::1111",
+        ] {
+            let ip: IpAddr = allowed.parse().unwrap();
+            assert!(!unifiedpush_ip_blocked(ip), "{allowed} should be allowed");
+        }
+    }
+
+    #[tokio::test]
+    async fn send_unifiedpush_rejects_ssrf_targets() {
+        let state = AppState::new(Config {
+            listen: "127.0.0.1:0".into(),
+            keys: vec!["secret".into()],
+            apns: None,
+            fcm: None,
+        })
+        .unwrap();
+        let samples = [
+            ("https://localhost/push", "unifiedpush_blocked_host"),
+            ("https://api.localhost/push", "unifiedpush_blocked_host"),
+            ("https://printer.local/push", "unifiedpush_blocked_host"),
+            ("https://127.0.0.1/push", "unifiedpush_blocked_address"),
+            ("https://10.0.0.8/push", "unifiedpush_blocked_address"),
+            ("https://192.168.1.9/push", "unifiedpush_blocked_address"),
+            (
+                "https://169.254.169.254/latest",
+                "unifiedpush_blocked_address",
+            ),
+            ("https://[::1]/push", "unifiedpush_blocked_address"),
+            (
+                "https://[::ffff:10.1.2.3]/push",
+                "unifiedpush_blocked_address",
+            ),
+            (
+                "https://[64:ff9b::a9fe:a9fe]/push",
+                "unifiedpush_blocked_address",
+            ),
+            (
+                "https://[2002:7f00:1::]/push",
+                "unifiedpush_blocked_address",
+            ),
+            ("https://user:pw@push.example.com/up", "user info"),
+            ("http://push.example.com/up", "https"),
+        ];
+        for (token, reason) in samples {
+            let request = unifiedpush_request(token);
+            let target = request.targets[0].clone();
+            let result = send_unifiedpush(&state, &request, &target).await.unwrap();
+            match result {
+                SendResult::Rejected(got) => {
+                    assert!(got.contains(reason), "{token}: {got} missing {reason}")
+                }
+                SendResult::Accepted | SendResult::Gone => {
+                    panic!("{token} was not rejected")
+                }
+            }
+        }
     }
 }
