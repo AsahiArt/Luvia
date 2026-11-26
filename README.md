@@ -135,7 +135,9 @@ iOS: default builds are `iosArm64` (device) only. `iosSimulatorArm64` (Apple Sil
 
 ## Notification surfaces
 
-Luvia has no push server. There is no APNs/FCM path, no relay, and no credential beyond the device SSH key — the phone speaks only to your host. Both notification surfaces are therefore driven by the running app and update only while it has execution time.
+Luvia has two separate notification paths: in-app status, which the running app draws itself, and an optional push wake through `luvia-relay`.
+
+**In-app status** updates only while the app has execution time. These surfaces do not add a credential beyond the device SSH key — the phone still speaks only to your host over pinned SSH.
 
 | Surface | Shows | Alerts |
 |---------|-------|--------|
@@ -144,11 +146,13 @@ Luvia has no push server. There is no APNs/FCM path, no relay, and no credential
 
 Treat both as a **status glance, not a pager**. For Beta that means:
 
-- iOS publishes a 30-second `staleDate`. Once the app is suspended and events stop arriving, the activity falls back to its stale presentation and stays there. No further alert is delivered until you foreground the app.
+- iOS publishes a 30-second `staleDate`. Once the app is suspended and events stop arriving, the activity falls back to its stale presentation and stays there. No further in-app alert is delivered until you foreground the app.
 - The Android notification is posted from the composition and dismissed when it leaves. If the process is killed, the notification goes with it.
-- Nothing wakes the phone for an agent prompt that arrives while the app is fully suspended.
+- The in-app surfaces themselves do not wake a fully suspended app.
 
-Each surface is confined to one class per platform (`LiveActivityController`, `StatusNotificationController`), so a push path can be added later without touching the shared client.
+Each in-app surface is confined to one class per platform (`LiveActivityController`, `StatusNotificationController`).
+
+**Push wakes** are optional and off unless the host has `relay.json`. `luvia-host watch` and the bridge can POST a content-free wake through `luvia-relay` to APNs, UnifiedPush, or FCM. That path is described in [Push wakes](#push-wakes) below. The relay never sees terminal text — only a token, a wake kind, a count, and an 8-hex host hash.
 
 ## ACP agents
 

@@ -17,3 +17,5 @@ captures/
 .luvia/
 __pycache__/
 *.pyc
+*.bak
+*.bak*
