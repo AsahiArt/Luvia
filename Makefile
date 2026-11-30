@@ -323,7 +323,7 @@ test-kotlin: shared-test ## Kotlin JVM tests
 	$(GRADLE) :shared:testDebugUnitTest
 
 test-android: ## Android debug assemble + unit tests
-	$(GRADLE) :androidApp:assembleDebug :shared:jvmTest :shared:testDebugUnitTest
+	$(GRADLE) :androidApp:assembleDebug :androidApp:testDebugUnitTest :shared:jvmTest :shared:testDebugUnitTest
 
 test: test-rust test-kotlin ## Rust workspace + Kotlin JVM tests
 

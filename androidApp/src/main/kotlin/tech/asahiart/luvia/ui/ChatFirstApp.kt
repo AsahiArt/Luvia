@@ -32,6 +32,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -52,8 +53,14 @@ import tech.asahiart.luvia.resolveStartupHost
 import tech.asahiart.luvia.shouldPresentPairing
 import tech.asahiart.luvia.toSortedUi
 import tech.asahiart.luvia.StatusNotificationController
+import tech.asahiart.luvia.WakeLaunch
 import tech.asahiart.luvia.thread.AgentThread
 import tech.asahiart.luvia.thread.SessionFilter
+import tech.asahiart.luvia.thread.WakeCursor
+import tech.asahiart.luvia.thread.WakeEvent
+import tech.asahiart.luvia.thread.WakeHost
+import tech.asahiart.luvia.thread.WakeRoute
+import tech.asahiart.luvia.thread.reducePushWake
 import tech.asahiart.luvia.thread.awaitingAcpThread
 import tech.asahiart.luvia.thread.filterSessions
 import tech.asahiart.luvia.FailureHandoff
@@ -74,6 +81,7 @@ private val TerminalOrigin = TransformOrigin(0.92f, 0.04f)
 fun ChatFirstApp(
     viewModel: LuviaViewModel,
     launchIntent: Intent?,
+    wakeLaunch: WakeLaunch = WakeLaunch.cold(null, null),
     pushEnabled: Boolean,
     hasPushDistributor: Boolean,
     onSetPushEnabled: (Boolean) -> Unit,
@@ -113,6 +121,10 @@ fun ChatFirstApp(
     val openThread = allThreads.firstOrNull { it.id == threadId }
     val openBlocked = launchIntent?.getBooleanExtra(StatusNotificationController.EXTRA_OPEN_BLOCKED, false) == true
     var consumedLaunch by rememberSaveable { mutableStateOf(false) }
+    var wakeConsumedEvent by rememberSaveable { mutableLongStateOf(WakeCursor.NONE) }
+    var wakePendingEvent by rememberSaveable { mutableLongStateOf(WakeCursor.NONE) }
+    var wakeSelectedEvent by rememberSaveable { mutableLongStateOf(WakeCursor.NONE) }
+    var wakeOpenedEvent by rememberSaveable { mutableLongStateOf(WakeCursor.NONE) }
 
     LaunchedEffect(profiles.map { it.hostId }) {
         if (startupApplied || profiles.isEmpty()) return@LaunchedEffect
@@ -162,8 +174,8 @@ fun ChatFirstApp(
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
-    LaunchedEffect(launchIntent, allThreads, consumedLaunch) {
-        if (consumedLaunch) return@LaunchedEffect
+    LaunchedEffect(launchIntent, allThreads, consumedLaunch, wakeLaunch.isWake) {
+        if (wakeLaunch.isWake || consumedLaunch) return@LaunchedEffect
         val id = launchIntent?.getStringExtra(StatusNotificationController.EXTRA_HOST_ID) ?: return@LaunchedEffect
         hostId = id
         filterName = if (openBlocked) SessionFilter.NeedsYou.name else filterName
@@ -220,6 +232,67 @@ fun ChatFirstApp(
             AgentKind.Pane -> thread.paneId?.let { workspace.openAgent(it) }
         }
         stage = "chat"
+    }
+
+    LaunchedEffect(
+        wakeLaunch,
+        catalogReady,
+        runtimes,
+        hostStates,
+        wakeConsumedEvent,
+        wakePendingEvent,
+        wakeSelectedEvent,
+        wakeOpenedEvent,
+    ) {
+        val hash = wakeLaunch.hostHash ?: return@LaunchedEffect
+        val kind = wakeLaunch.wake ?: return@LaunchedEffect
+        val cursor = WakeCursor(
+            consumedEventId = wakeConsumedEvent,
+            pendingEventId = wakePendingEvent,
+            selectedEventId = wakeSelectedEvent,
+            openedEventId = wakeOpenedEvent,
+        )
+        val wakeHosts = profiles.map { profile ->
+            val id = profile.hostId
+            val runtime = runtimes.firstOrNull { it.profile.hostId == id }
+            val hostState = hostStates[id]
+            val snapshotAgents = runtime?.snapshot?.agents
+            WakeHost(
+                hostId = id,
+                hostname = profile.name,
+                agentsReady = snapshotAgents != null &&
+                    hostState?.loading != true &&
+                    snapshotAgents.map { it.paneId } == hostState?.agents?.map { it.paneId },
+                acpOpen = hostState != null && hostState.acp.open,
+            )
+        }
+        val wakeThreads = hostStates.flatMap { (id, hostState) -> sortSessions(hostState.threads(id)) }
+        val decision = reducePushWake(
+            cursor,
+            WakeEvent(wakeLaunch.eventId, hash, kind),
+            wakeHosts,
+            wakeThreads,
+            catalogReady,
+        )
+        wakeConsumedEvent = decision.cursor.consumedEventId
+        wakePendingEvent = decision.cursor.pendingEventId
+        wakeSelectedEvent = decision.cursor.selectedEventId
+        wakeOpenedEvent = decision.cursor.openedEventId
+        decision.selection?.let { selection ->
+            startupApplied = true
+            hostId = selection.hostId
+            when (selection.route) {
+                WakeRoute.Blocked, WakeRoute.Permission -> {
+                    filterName = SessionFilter.NeedsYou.name
+                    stage = "sessions"
+                }
+                WakeRoute.Done, WakeRoute.OpenHost -> {
+                    filterName = SessionFilter.All.name
+                    stage = "sessions"
+                }
+            }
+        }
+        decision.openThread?.let(::openThread)
     }
 
     fun conversationIds(thread: AgentThread?): Set<String> {

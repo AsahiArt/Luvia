@@ -7,32 +7,44 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.material3.Surface
-import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
-import androidx.core.util.Consumer
 import tech.asahiart.luvia.ui.theme.LuviaTheme
 
 class MainActivity : ComponentActivity() {
+    internal val launchIntentState = mutableStateOf<Intent?>(null)
+    internal val wakeLaunchState = mutableStateOf(WakeLaunch.cold(null, null))
+
     override fun onCreate(savedInstanceState: Bundle?) {
         applyLuviaEdgeToEdge()
+        val (hostHash, wake) = wakeFields(intent)
+        wakeLaunchState.value = WakeLaunch.restore(
+            WakeLaunch.read(savedInstanceState),
+            WakeLaunch.cold(hostHash, wake),
+        )
+        launchIntentState.value = intent
         super.onCreate(savedInstanceState)
         setContent {
-            var launchIntent by remember { mutableStateOf(intent) }
-            val activity = this@MainActivity
-            DisposableEffect(activity) {
-                val listener = Consumer<Intent> { incoming -> launchIntent = incoming }
-                activity.addOnNewIntentListener(listener)
-                onDispose { activity.removeOnNewIntentListener(listener) }
-            }
+            val launchIntent = launchIntentState.value
+            val wakeLaunch = wakeLaunchState.value
             LuviaTheme {
                 Surface {
-                    LuviaApp(launchIntent = launchIntent)
+                    LuviaApp(launchIntent = launchIntent, wakeLaunch = wakeLaunch)
                 }
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        launchIntentState.value = intent
+        val (hostHash, wake) = wakeFields(intent)
+        wakeLaunchState.value = wakeLaunchState.value.advance(hostHash, wake)
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        wakeLaunchState.value.write(outState)
     }
 }
 
@@ -43,4 +55,3 @@ internal fun ComponentActivity.applyLuviaEdgeToEdge() {
         window.isNavigationBarContrastEnforced = false
     }
 }
-
