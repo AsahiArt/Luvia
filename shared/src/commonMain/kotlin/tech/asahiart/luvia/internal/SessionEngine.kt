@@ -90,6 +90,7 @@ internal sealed class LiveUpdate {
 internal class SessionEngine(
     private val channels: ByteChannelFactory,
     private val authToken: String?,
+    private val onClose: (SessionEngine) -> Unit = {},
 ) {
     private val mutex = Mutex()
     private val unarySlots = Array(UNARY_POOL_SIZE) { UnarySlot() }
@@ -125,6 +126,7 @@ internal class SessionEngine(
             slot.mux = null
         }
         drainActive().forEach { it.close() }
+        onClose(this)
     }
 
     /** Channels still registered, including pooled unary sessions. Test seam. */

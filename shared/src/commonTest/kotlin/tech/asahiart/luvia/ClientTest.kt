@@ -2,7 +2,12 @@ package tech.asahiart.luvia
 
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertIs
 import kotlin.test.assertTrue
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.toList
@@ -32,6 +37,90 @@ class ClientTest {
         assertEquals(Luvia.protocolName, session.capabilities.protocolName)
         assertEquals(Luvia.protocolMajor, session.capabilities.protocolMajor)
         session.close()
+    }
+
+    @Test
+    fun simultaneousOpensKeepIndependentEngines() = runTest {
+        val routed = mutableListOf<Pair<String, String>>()
+        val routeLock = Mutex()
+        val factory =
+            ScriptedFactory(backgroundScope) { framer ->
+                dispatchRouted(framer, routed, routeLock)
+            }
+        val client = LuviaClient(factory)
+        val discovered = (client.discover() as Outcome.Ok).value
+        assertEquals(listOf("alpha", "beta"), discovered.map { it.name })
+        val alpha = (client.open("alpha") as Outcome.Ok).value
+        val beta = (client.open("beta") as Outcome.Ok).value
+        assertTrue(alpha.engine !== beta.engine)
+        assertEquals("alpha", alpha.capabilities.sessionName)
+        assertEquals("beta", beta.capabilities.sessionName)
+        assertTrue(Methods.AGENT_LIST !in alpha.capabilities.methods)
+        assertTrue(Methods.AGENT_LIST in beta.capabilities.methods)
+        val opensAfterHandshake = factory.opens
+        assertEquals(3, opensAfterHandshake)
+        val again = (client.discover() as Outcome.Ok).value
+        assertEquals(listOf("alpha", "beta"), again.map { it.name })
+        assertEquals("alpha", alpha.capabilities.sessionName)
+        assertEquals("beta", beta.capabilities.sessionName)
+        assertIs<Outcome.Ok<SessionSnapshot>>(alpha.snapshot())
+        assertIs<Outcome.Ok<SessionSnapshot>>(beta.snapshot())
+        assertIs<Outcome.Err<List<AgentSummary>>>(alpha.listAgents()).failure.let {
+            assertIs<Failure.CapabilityMissing>(it)
+        }
+        assertIs<Outcome.Ok<List<AgentSummary>>>(beta.listAgents())
+        assertEquals(opensAfterHandshake + 1, factory.opens)
+        val seen = routeLock.withLock { routed.toList() }
+        assertTrue(seen.contains("alpha" to Methods.SNAPSHOT))
+        assertTrue(seen.contains("beta" to Methods.SNAPSHOT))
+        assertTrue(seen.contains("beta" to Methods.AGENT_LIST))
+        assertTrue(seen.none { it == "alpha" to Methods.AGENT_LIST })
+        alpha.close()
+        assertIs<Failure.Closed>((alpha.snapshot() as Outcome.Err).failure)
+        assertIs<Outcome.Ok<SessionSnapshot>>(beta.snapshot())
+        assertEquals("beta", beta.capabilities.sessionName)
+        assertEquals(0, alpha.engine.activeChannelCount())
+        assertTrue(beta.engine.activeChannelCount() > 0)
+        client.close()
+        assertIs<Failure.Closed>((beta.snapshot() as Outcome.Err).failure)
+        assertIs<Failure.Closed>((client.discover() as Outcome.Err).failure)
+        assertIs<Failure.Closed>((client.open("beta") as Outcome.Err).failure)
+        assertEquals(0, beta.engine.activeChannelCount())
+    }
+
+    @Test
+    fun cancelledOpenReleasesTheHandleAndLeavesDiscoverUsable() = runTest {
+        val started = CompletableDeferred<Unit>()
+        val released = CompletableDeferred<Unit>()
+        val factory =
+            ScriptedFactory(backgroundScope) { framer ->
+                val prelude = parseObject(framer.readFrame())
+                when (prelude["operation"]?.let { (it as JsonPrimitive).content }) {
+                    "discover" ->
+                        framer.writeFrame(
+                            """{"version":1,"sessions":[{"name":"default","default":true,"running":true,"transport":"unix_socket"}]}""",
+                        )
+                    "open" -> {
+                        framer.writeFrame("""{"version":1,"status":"ready","session":"default"}""")
+                        decodeUhpRequest(framer.readFrame())
+                        started.complete(Unit)
+                        try {
+                            framer.readFrame()
+                        } catch (_: Exception) {
+                            released.complete(Unit)
+                        }
+                    }
+                }
+            }
+        val client = LuviaClient(factory)
+        val opening = launch { client.open("default") }
+        started.await()
+        opening.cancel()
+        opening.join()
+        released.await()
+        val sessions = (client.discover() as Outcome.Ok).value
+        assertEquals("default", sessions.single().name)
+        client.close()
     }
 
     @Test
@@ -108,6 +197,84 @@ class ClientTest {
         assertEquals(5, first.frame.contentRevision)
         assertEquals("ready", first.frame.text)
         session.close()
+    }
+
+    private suspend fun dispatchRouted(
+        framer: NdjsonFramer,
+        routed: MutableList<Pair<String, String>>,
+        routeLock: Mutex,
+    ) {
+        val prelude = parseObject(framer.readFrame())
+        when (prelude["operation"]?.let { (it as JsonPrimitive).content }) {
+            "discover" -> {
+                framer.writeFrame(
+                    """{"version":1,"sessions":[{"name":"alpha","default":true,"running":true,"transport":"unix_socket"},{"name":"beta","default":false,"running":true,"transport":"unix_socket"}]}""",
+                )
+            }
+            "open" -> {
+                val session = (prelude["session"] as JsonPrimitive).content
+                framer.writeFrame("""{"version":1,"status":"ready","session":"$session"}""")
+                while (true) {
+                    val request =
+                        try {
+                            decodeUhpRequest(framer.readFrame())
+                        } catch (error: kotlinx.coroutines.CancellationException) {
+                            throw error
+                        } catch (_: Exception) {
+                            return
+                        }
+                    routeLock.withLock { routed += session to request.method }
+                    val methods =
+                        if (session == "beta") {
+                            listOf(Methods.CAPABILITIES, Methods.SNAPSHOT, Methods.AGENT_LIST)
+                        } else {
+                            listOf(Methods.CAPABILITIES, Methods.SNAPSHOT)
+                        }
+                    val result =
+                        when (request.method) {
+                            Methods.CAPABILITIES ->
+                                buildJsonObject {
+                                    put("type", "uhp_capabilities")
+                                    put(
+                                        "protocol",
+                                        buildJsonObject {
+                                            put("name", "luvus-uhp")
+                                            put("major", 1)
+                                            put("minor", 0)
+                                        },
+                                    )
+                                    put("methods", stringArray(methods))
+                                    put("session", session)
+                                }
+                            Methods.SNAPSHOT ->
+                                buildJsonObject {
+                                    put("type", "session_snapshot")
+                                    put("session", session)
+                                    put("server_generation", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+                                    put("event_sequence", 1)
+                                    put("workspaces", buildJsonArray { })
+                                }
+                            Methods.AGENT_LIST ->
+                                buildJsonObject {
+                                    put("type", "agent_list")
+                                    put("agents", buildJsonArray { })
+                                }
+                            else -> buildJsonObject { put("type", "ok") }
+                        }
+                    val envelope =
+                        buildJsonObject {
+                            put("id", request.id)
+                            put("result", result)
+                        }
+                    framer.writeFrame(
+                        tech.asahiart.luvia.internal.compactJson.encodeToString(
+                            JsonObject.serializer(),
+                            envelope,
+                        ),
+                    )
+                }
+            }
+        }
     }
 
     private suspend fun dispatch(

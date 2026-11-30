@@ -87,6 +87,7 @@ internal data class WorkspaceFile(
     val tabCount: Int = 0,
     val branch: String? = null,
     val cwd: String? = null,
+    val workspaceId: String? = null,
 )
 
 @Serializable
@@ -100,6 +101,7 @@ internal data class AgentFile(
     val session: String? = null,
     val focused: Boolean = false,
     val workspace: String? = null,
+    val workspaceId: String? = null,
     val workspaceName: String? = null,
     val tab: String? = null,
     val cwd: String? = null,
@@ -114,6 +116,7 @@ internal data class TaskFile(
     val id: String,
     val title: String,
     val status: String,
+    val workspaceId: String? = null,
 )
 
 internal class DataStoreHostStore(
@@ -349,7 +352,7 @@ private fun TopologyFile.toPublic(): CachedTopology =
         eventSequence = eventSequence,
         workspaces = workspaces.map { it.toPublic() },
         agents = agents.map { it.toPublic() },
-        tasks = tasks.map { TaskSummary(it.id, it.title, it.status) },
+        tasks = tasks.map { TaskSummary(it.id, it.title, it.status, it.workspaceId) },
         capturedAtEpochMs = capturedAtEpochMs,
     )
 
@@ -360,7 +363,7 @@ private fun CachedTopology.toFile(): TopologyFile =
         eventSequence = eventSequence,
         workspaces = workspaces.map { it.toFile() },
         agents = agents.map { it.toFile() },
-        tasks = tasks.map { TaskFile(it.id, it.title, it.status) },
+        tasks = tasks.map { TaskFile(it.id, it.title, it.status, it.workspaceId) },
         capturedAtEpochMs = capturedAtEpochMs,
     )
 
@@ -373,6 +376,7 @@ private fun WorkspaceFile.toPublic(): WorkspaceSummary =
         tabCount = tabCount,
         branch = branch,
         cwd = cwd,
+        workspaceId = workspaceId,
     )
 
 private fun WorkspaceSummary.toFile(): WorkspaceFile =
@@ -384,6 +388,7 @@ private fun WorkspaceSummary.toFile(): WorkspaceFile =
         tabCount = tabCount,
         branch = branch,
         cwd = cwd,
+        workspaceId = workspaceId,
     )
 
 private fun AgentFile.toPublic(): AgentSummary =
@@ -397,6 +402,7 @@ private fun AgentFile.toPublic(): AgentSummary =
         session = session,
         focused = focused,
         workspace = workspace,
+        workspaceId = workspaceId,
         workspaceName = workspaceName,
         tab = tab,
         cwd = cwd,
@@ -417,6 +423,7 @@ private fun AgentSummary.toFile(): AgentFile =
         session = session,
         focused = focused,
         workspace = workspace,
+        workspaceId = workspaceId,
         workspaceName = workspaceName,
         tab = tab,
         cwd = cwd,

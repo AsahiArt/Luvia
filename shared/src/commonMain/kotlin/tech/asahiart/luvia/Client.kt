@@ -1,5 +1,10 @@
 package tech.asahiart.luvia
 
+import kotlin.concurrent.atomics.AtomicReference
+import kotlin.concurrent.atomics.ExperimentalAtomicApi
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -45,20 +50,75 @@ import tech.asahiart.luvia.internal.mapAcpAgents
 import tech.asahiart.luvia.internal.mapAcpSessionAck
 import tech.asahiart.luvia.internal.mapAcpSessionList
 
+@OptIn(ExperimentalAtomicApi::class)
 public class LuviaClient internal constructor(
-    channels: ByteChannelFactory,
-    authToken: String? = null,
+    private val channels: ByteChannelFactory,
+    private val authToken: String? = null,
 ) {
     private val engine = SessionEngine(channels, authToken)
+    private val handles = AtomicReference(OpenHandles())
 
     public suspend fun discover(): Outcome<List<DiscoveredSession>> = engine.discover()
 
-    public suspend fun open(sessionName: String): Outcome<LuviaSession> = engine.open(sessionName)
+    public suspend fun open(sessionName: String): Outcome<LuviaSession> {
+        val sessionEngine = SessionEngine(channels, authToken) { release(it) }
+        if (!track(sessionEngine)) {
+            sessionEngine.close()
+            return fail(Failure.Closed())
+        }
+        try {
+            val opened = sessionEngine.open(sessionName)
+            currentCoroutineContext().ensureActive()
+            return when (opened) {
+                is Outcome.Ok -> opened
+                is Outcome.Err -> {
+                    sessionEngine.close()
+                    opened
+                }
+            }
+        } catch (error: CancellationException) {
+            sessionEngine.close()
+            throw error
+        }
+    }
 
     public fun close() {
         engine.close()
+        drainHandles().forEach { it.close() }
+    }
+
+    private fun track(sessionEngine: SessionEngine): Boolean {
+        while (true) {
+            val current = handles.load()
+            if (current.closed) return false
+            val next = current.copy(engines = current.engines + sessionEngine)
+            if (handles.compareAndSet(current, next)) return true
+        }
+    }
+
+    private fun release(sessionEngine: SessionEngine) {
+        while (true) {
+            val current = handles.load()
+            if (sessionEngine !in current.engines) return
+            val next = current.copy(engines = current.engines - sessionEngine)
+            if (handles.compareAndSet(current, next)) return
+        }
+    }
+
+    private fun drainHandles(): List<SessionEngine> {
+        while (true) {
+            val current = handles.load()
+            val next = OpenHandles(closed = true, engines = emptySet())
+            if (handles.compareAndSet(current, next)) return current.engines.toList()
+        }
     }
 }
+
+@OptIn(ExperimentalAtomicApi::class)
+private data class OpenHandles(
+    val closed: Boolean = false,
+    val engines: Set<SessionEngine> = emptySet(),
+)
 
 public class LuviaSession internal constructor(
     internal val engine: SessionEngine,

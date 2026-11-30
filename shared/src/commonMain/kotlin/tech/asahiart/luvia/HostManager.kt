@@ -637,43 +637,147 @@ public class HostManager internal constructor(
     private suspend fun pullSessionState(hostId: String, session: LuviaSession): Outcome<Unit> =
         coroutineScope {
             val snapshotDeferred = async { session.snapshot() }
-            val tasksDeferred = async { session.listTasks() }
-            val agentsDeferred = async { session.listAgents() }
+            val tasksDeferred = async { listedTasks(session) }
+            val agentsDeferred = async { listedAgents(session) }
             val snapshot =
                 when (val result = snapshotDeferred.await()) {
                     is Outcome.Err -> return@coroutineScope fail(result.failure)
                     is Outcome.Ok -> result.value
                 }
-            val tasks =
-                when (val result = tasksDeferred.await()) {
-                    is Outcome.Err -> emptyList()
-                    is Outcome.Ok -> result.value
-                }
-            val agents =
-                when (val result = agentsDeferred.await()) {
-                    is Outcome.Err -> snapshot.agents
-                    is Outcome.Ok -> result.value
-                }
-            mutex.withLock {
-                live[hostId]?.snapshot = snapshot
-                live[hostId]?.tasks = tasks
-                live[hostId]?.agents = agents
-            }
-            store.rememberTopology(
+            val (listed, supported) = agentsDeferred.await()
+            applySnapshotFence(
                 hostId,
-                CachedTopology(
-                    sessionName = snapshot.sessionName,
-                    serverGeneration = snapshot.serverGeneration,
-                    eventSequence = snapshot.eventSequence,
-                    workspaces = snapshot.workspaces,
-                    agents = agents,
-                    tasks = tasks,
-                    capturedAtEpochMs = nowEpochMs(),
-                ),
+                snapshot,
+                listedAgents = if (supported) listed else snapshot.agents,
+                agentListAuthoritative = supported,
+                listedTasks = tasksDeferred.await(),
             )
-            mutex.withLock { publishLocked(catalogHosts) }
             ok(Unit)
         }
+
+    /**
+     * `session.snapshot` pane rows omit `agent.list` metadata. The list is the
+     * roster; a transient list failure must not replace it, or the cached
+     * topology, with those thinner rows. The snapshot's generation and event
+     * sequence are still captured as the subscribe fence when they are not older.
+     */
+    private suspend fun applySnapshotFence(
+        hostId: String,
+        snapshot: SessionSnapshot,
+        listedAgents: List<AgentSummary>?,
+        agentListAuthoritative: Boolean,
+        listedTasks: List<TaskSummary>?,
+    ) {
+        val resolved =
+            mutex.withLock {
+                val host = live[hostId]
+                if (host != null && !acceptsFence(host.snapshot, snapshot)) {
+                    return@withLock null
+                }
+                val cached =
+                    catalogHosts.firstOrNull { it.hostId == hostId }?.topology
+                val agents: List<AgentSummary>
+                val agentsFromList: Boolean
+                when {
+                    listedAgents != null && agentListAuthoritative -> {
+                        agents = listedAgents
+                        agentsFromList = true
+                    }
+                    listedAgents != null -> {
+                        agents = listedAgents
+                        agentsFromList = false
+                    }
+                    host != null && host.agentsFromList -> {
+                        agents = host.agents
+                        agentsFromList = true
+                    }
+                    cached != null && cached.agents.isNotEmpty() -> {
+                        agents = cached.agents
+                        agentsFromList = true
+                    }
+                    host != null && host.agents.isNotEmpty() -> {
+                        agents = host.agents
+                        agentsFromList = false
+                    }
+                    else -> {
+                        agents = snapshot.agents
+                        agentsFromList = false
+                    }
+                }
+                val tasks: List<TaskSummary>
+                val tasksFromList: Boolean
+                when {
+                    listedTasks != null -> {
+                        tasks = listedTasks
+                        tasksFromList = true
+                    }
+                    host != null && host.tasksFromList -> {
+                        tasks = host.tasks
+                        tasksFromList = true
+                    }
+                    cached != null && cached.tasks.isNotEmpty() -> {
+                        tasks = cached.tasks
+                        tasksFromList = true
+                    }
+                    host != null && host.tasks.isNotEmpty() -> {
+                        tasks = host.tasks
+                        tasksFromList = false
+                    }
+                    else -> {
+                        tasks = emptyList()
+                        tasksFromList = false
+                    }
+                }
+                if (host != null) {
+                    host.snapshot = snapshot.copy(agents = agents)
+                    host.agents = agents
+                    host.tasks = tasks
+                    host.agentsFromList = agentsFromList
+                    host.tasksFromList = tasksFromList
+                }
+                PulledRoster(agents, tasks)
+            } ?: return
+        store.rememberTopology(
+            hostId,
+            CachedTopology(
+                sessionName = snapshot.sessionName,
+                serverGeneration = snapshot.serverGeneration,
+                eventSequence = snapshot.eventSequence,
+                workspaces = snapshot.workspaces,
+                agents = resolved.agents,
+                tasks = resolved.tasks,
+                capturedAtEpochMs = nowEpochMs(),
+            ),
+        )
+        mutex.withLock { publishLocked(catalogHosts) }
+    }
+
+    private suspend fun listedAgents(session: LuviaSession): Pair<List<AgentSummary>?, Boolean> {
+        if (!session.supports(UhpMethods.AGENT_LIST)) return null to false
+        return when (val result = session.listAgents()) {
+            is Outcome.Ok -> result.value to true
+            is Outcome.Err -> null to true
+        }
+    }
+
+    private suspend fun listedTasks(session: LuviaSession): List<TaskSummary>? =
+        when (val result = session.listTasks()) {
+            is Outcome.Ok -> result.value
+            is Outcome.Err -> null
+        }
+
+    private fun acceptsFence(current: SessionSnapshot?, incoming: SessionSnapshot): Boolean {
+        if (current == null) return true
+        val currentGeneration = current.serverGeneration
+        val incomingGeneration = incoming.serverGeneration
+        if (currentGeneration.isNotEmpty() &&
+            incomingGeneration.isNotEmpty() &&
+            currentGeneration != incomingGeneration
+        ) {
+            return true
+        }
+        return incoming.eventSequence >= current.eventSequence
+    }
 
     private suspend fun handleLiveUpdate(
         hostId: String,
@@ -682,17 +786,18 @@ public class HostManager internal constructor(
     ) {
         when (update) {
             is tech.asahiart.luvia.internal.LiveUpdate.Snapshot -> {
-                mutex.withLock {
-                    live[hostId]?.snapshot = update.snapshot
-                    live[hostId]?.agents = update.snapshot.agents
+                coroutineScope {
+                    val agentsDeferred = async { listedAgents(session) }
+                    val tasksDeferred = async { listedTasks(session) }
+                    val (listed, supported) = agentsDeferred.await()
+                    applySnapshotFence(
+                        hostId,
+                        update.snapshot,
+                        listedAgents = if (supported) listed else update.snapshot.agents,
+                        agentListAuthoritative = supported,
+                        listedTasks = tasksDeferred.await(),
+                    )
                 }
-                val tasks =
-                    when (val result = session.listTasks()) {
-                        is Outcome.Ok -> result.value
-                        is Outcome.Err -> mutex.withLock { live[hostId]?.tasks } ?: emptyList()
-                    }
-                mutex.withLock { live[hostId]?.tasks = tasks }
-                rememberLiveTopology(hostId)
             }
             is tech.asahiart.luvia.internal.LiveUpdate.Event -> {
                 applyBusEvent(hostId, session, update.bus)
@@ -859,6 +964,8 @@ public class HostManager internal constructor(
         var snapshot: SessionSnapshot? = null
         var tasks: List<TaskSummary> = emptyList()
         var agents: List<AgentSummary> = emptyList()
+        var agentsFromList: Boolean = false
+        var tasksFromList: Boolean = false
         var forcedLink: HostLink? = null
         var lastFailure: Failure? = null
 
@@ -932,6 +1039,11 @@ public class HostManager internal constructor(
     }
 
 }
+
+private data class PulledRoster(
+    val agents: List<AgentSummary>,
+    val tasks: List<TaskSummary>,
+)
 
 private data class Reachability(
     val addresses: List<String>,

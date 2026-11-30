@@ -11,6 +11,8 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runCurrent
@@ -520,6 +522,37 @@ class HostManagerTest {
     }
 
     @Test
+    fun resyncKeepsAuthoritativeAgentListWhenSnapshotIsThin() = runTest {
+        val path = FileSystem.SYSTEM_TEMPORARY_DIRECTORY / "luvia-hm-roster-${Random.nextLong()}.json"
+        val store = HostStore(path.toString(), backgroundScope)
+        val vault = MemoryVault()
+        val profile = sampleProfile()
+        vault.save(profile.id, "not-a-real-key")
+        val script = RosterScript()
+        val manager =
+            HostManager(store, vault, backgroundScope) { _, _ ->
+                val factory = ScriptedFactory(backgroundScope) { framer -> rosterBridge(framer, script) }
+                ProfileConnectResult(
+                    ok(HostConnection(connectedHostForTest(LuviaClient(factory)), "10.0.0.8")),
+                )
+            }
+        store.upsert(profile)
+        advanceUntilIdle()
+        manager.connect(profile.hostId)
+        val reached = manager.awaitCurrentConnect(profile.hostId)
+        assertIs<Outcome.Ok<Unit>>(reached)
+        script.sawFailedList.await()
+        advanceUntilIdle()
+        assertRoster(manager, store, profile.hostId)
+        script.markStale()
+        val refreshed = manager.refresh(profile.hostId)
+        assertIs<Outcome.Ok<Unit>>(refreshed)
+        advanceUntilIdle()
+        assertRoster(manager, store, profile.hostId)
+        manager.close()
+    }
+
+    @Test
     fun parseConnectionAddressesSplitsHostList() {
         assertEquals(
             listOf("192.168.1.8", "studio.local"),
@@ -662,3 +695,183 @@ private fun sampleProfile(): HostProfile =
                 capturedAtEpochMs = 1,
             ),
     )
+
+private class RosterScript {
+    private val gate = Mutex()
+    private var snapshots = 0
+    private var agentLists = 0
+    private var taskLists = 0
+    private var subscriptions = 0
+    private var stale = false
+    val sawFailedList = CompletableDeferred<Unit>()
+
+    suspend fun markStale() {
+        gate.withLock { stale = true }
+    }
+
+    suspend fun snapshotParts(): Pair<Long, String> =
+        gate.withLock {
+            snapshots += 1
+            if (stale) {
+                1L to "stale-workspace"
+            } else if (snapshots == 1) {
+                10L to "before"
+            } else {
+                12L to "after-resync"
+            }
+        }
+
+    suspend fun agentBody(): String? =
+        gate.withLock {
+            agentLists += 1
+            val body =
+                when {
+                    stale -> POISON_AGENTS
+                    agentLists == 1 -> FIRST_AGENTS
+                    agentLists == 2 -> FRESH_AGENTS
+                    else -> null
+                }
+            if (agentLists >= 3) sawFailedList.complete(Unit)
+            body
+        }
+
+    suspend fun taskBody(): String? =
+        gate.withLock {
+            taskLists += 1
+            when {
+                stale -> POISON_TASKS
+                taskLists == 1 -> FIRST_TASKS
+                else -> null
+            }
+        }
+
+    suspend fun subscriptionIndex(): Int =
+        gate.withLock {
+            subscriptions += 1
+            subscriptions
+        }
+
+    private companion object {
+        const val FIRST_AGENTS: String =
+            """{"type":"agent_list","agents":[{"pane":"2","name":"from-list","status":"idle","agent":"pi","workspace_id":"ws-1","project":"First","branch":"old"}]}"""
+        const val FRESH_AGENTS: String =
+            """{"type":"agent_list","agents":[{"pane":"9","name":"fresh-list","status":"working","agent":"pi","workspace_id":"ws-9","project":"OpenTactic","branch":"main","cwd":"/tmp/proj"}]}"""
+        const val POISON_AGENTS: String =
+            """{"type":"agent_list","agents":[{"pane":"9","name":"poison","status":"idle","agent":"pi","workspace_id":"ws-poison","project":"Poison","branch":"stale"}]}"""
+        const val FIRST_TASKS: String =
+            """{"type":"task_list","tasks":[{"id":"t1","title":"Ship","status":"running"}]}"""
+        const val POISON_TASKS: String =
+            """{"type":"task_list","tasks":[{"id":"poison","title":"Poison","status":"failed"}]}"""
+    }
+}
+
+private suspend fun rosterBridge(framer: NdjsonFramer, script: RosterScript) {
+    val first = parseObject(framer.readFrame())
+    when ((first["operation"] as? JsonPrimitive)?.content) {
+        "discover" -> {
+            framer.writeFrame(
+                """{"version":1,"sessions":[{"name":"default","default":true,"running":true,"transport":"unix_socket"}]}""",
+            )
+            return
+        }
+        "open" -> framer.writeFrame("""{"version":1,"status":"ready","session":"default"}""")
+        else -> return
+    }
+    while (true) {
+        val request =
+            try {
+                decodeUhpRequest(framer.readFrame())
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                return
+            }
+        when (request.method) {
+            Methods.AGENT_LIST -> {
+                val body = script.agentBody()
+                if (body == null) {
+                    framer.writeFrame(
+                        """{"id":"${request.id}","error":{"code":"unavailable","message":"temporary"}}""",
+                    )
+                } else {
+                    writeRosterResult(framer, request.id, body)
+                }
+            }
+            Methods.TASK_LIST -> {
+                val body = script.taskBody()
+                if (body == null) {
+                    framer.writeFrame(
+                        """{"id":"${request.id}","error":{"code":"unavailable","message":"temporary"}}""",
+                    )
+                } else {
+                    writeRosterResult(framer, request.id, body)
+                }
+            }
+            Methods.SNAPSHOT -> {
+                val (sequence, workspace) = script.snapshotParts()
+                writeRosterResult(framer, request.id, rosterSnapshot(sequence, workspace))
+            }
+            Methods.CAPABILITIES -> writeRosterResult(framer, request.id, ROSTER_CAPABILITIES)
+            Methods.EVENTS_SUBSCRIBE -> {
+                writeRosterResult(
+                    framer,
+                    request.id,
+                    """{"type":"subscription_started","sequence":10,"queue_capacity":256,"loss_behavior":"resync_required_then_close"}""",
+                )
+                if (script.subscriptionIndex() == 1) {
+                    framer.writeFrame(
+                        """{"event":"pane.focused","sequence":12,"data":{"pane":"2"}}""",
+                    )
+                }
+                try {
+                    while (true) {
+                        framer.readFrame()
+                    }
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (_: Exception) {
+                    return
+                }
+            }
+            else -> writeRosterResult(framer, request.id, """{"type":"ok"}""")
+        }
+    }
+}
+
+private suspend fun writeRosterResult(framer: NdjsonFramer, id: String, resultJson: String) {
+    val envelope =
+        buildJsonObject {
+            put("id", id)
+            put("result", parseObject(resultJson))
+        }
+    framer.writeFrame(compactJson.encodeToString(JsonObject.serializer(), envelope))
+}
+
+private fun rosterSnapshot(sequence: Long, workspace: String): String =
+    """{"type":"session_snapshot","protocol":{"name":"luvus-uhp","major":1,"minor":0},"session":"default","server_generation":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","event_sequence":$sequence,"workspaces":[{"index":1,"name":"$workspace","pinned":false,"active":true,"tabs":[{"index":1,"panes":[{"pane_id":"2","kind":"terminal","agent":"pi","agent_status":"idle","agent_name":"thin-snapshot"}]}]}]}"""
+
+private suspend fun assertRoster(manager: HostManager, store: HostStore, hostId: String) {
+    val runtime = manager.hosts.value.single { it.profile.hostId == hostId }
+    val agent = runtime.snapshot?.agents?.single()
+    assertEquals("fresh-list", agent?.name)
+    assertEquals("9", agent?.paneId)
+    assertEquals("ws-9", agent?.workspaceId)
+    assertEquals("OpenTactic", agent?.project)
+    assertEquals("main", agent?.branch)
+    assertEquals("after-resync", runtime.snapshot?.workspaces?.single()?.name)
+    assertEquals(12L, runtime.snapshot?.eventSequence)
+    assertEquals("Ship", runtime.tasks.single().title)
+    val stored = store.current().hosts.single { it.hostId == hostId }.topology
+    val persisted = stored?.agents?.single()
+    assertEquals("fresh-list", persisted?.name)
+    assertEquals("ws-9", persisted?.workspaceId)
+    assertEquals("OpenTactic", persisted?.project)
+    assertEquals("main", persisted?.branch)
+    assertEquals("after-resync", stored?.workspaces?.single()?.name)
+    assertEquals(12L, stored?.eventSequence)
+    assertEquals("t1", stored?.tasks?.single()?.id)
+    assertTrue(stored?.agents?.none { it.name == "thin-snapshot" || it.name == "poison" } == true)
+}
+
+private const val ROSTER_CAPABILITIES: String =
+    """{"type":"uhp_capabilities","protocol":{"name":"luvus-uhp","major":1,"minor":0},"methods":["uhp.capabilities","session.snapshot","events.subscribe","agent.list","task.list"],"session":"default","event_sequence":10,"server_generation":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"""
