@@ -53,26 +53,11 @@ def run(cmd: list[str], **kw) -> subprocess.CompletedProcess:
 class Bridge:
     """One SSH connection to the forced command, framed as LF-terminated JSON."""
 
-    def __init__(self, key_path: Path, user: str, port: int) -> None:
+    def __init__(self, command: list[str]) -> None:
         self._err = tempfile.TemporaryFile(mode="w+b")
         self._buf = b""
         self.proc = subprocess.Popen(
-            [
-                "ssh",
-                # No remote command is given, so ssh would request a PTY by
-                # default. Terminal echo would feed every request we write back
-                # to us as if it were a response, and the line discipline would
-                # rewrite the framing.
-                "-T",
-                "-i", str(key_path),
-                "-p", str(port),
-                "-o", "IdentitiesOnly=yes",
-                "-o", "StrictHostKeyChecking=no",
-                "-o", "UserKnownHostsFile=/dev/null",
-                "-o", "LogLevel=ERROR",
-                "-o", "BatchMode=yes",
-                f"{user}@localhost",
-            ],
+            command,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             # A pipe would deadlock: reading it blocks until the child exits, but
@@ -130,6 +115,7 @@ class Bridge:
             self.proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             self.proc.kill()
+            self.proc.wait()
         try:
             self._err.close()
         except Exception:
@@ -154,7 +140,90 @@ def decode_pairing_code(code: str) -> dict:
     return json.loads(base64.urlsafe_b64decode(padded).decode())
 
 
+def verify_isolated_handshake() -> int:
+    """Prove Hello is answered before open, without touching the user's SSH files."""
+    from cryptography.hazmat.primitives.serialization import load_ssh_private_key
+
+    root = Path(tempfile.mkdtemp(prefix="luvia-handshake-"))
+    try:
+        home = root / "home"
+        home.mkdir()
+        (root / "luvus").mkdir()
+        env = os.environ.copy()
+        env.update({
+            "HOME": str(home),
+            "LUVIA_HOME": str(root / "state"),
+            "LUVIA_AUTHORIZED_KEYS": str(root / "authorized_keys"),
+            "LUVUS_HOME": str(root / "luvus"),
+            "LUVIA_NO_TAILSCALE": "1",
+        })
+        host_bin = REPO / "target" / "debug" / "luvia-host"
+        built = run(["cargo", "build", "-p", "luvia-host"], cwd=REPO)
+        if not check(built.returncode == 0, "debug luvia-host built", built.stderr[-2000:]):
+            return 1
+        key_path = root / "device"
+        generated = run(["ssh-keygen", "-t", "ed25519", "-N", "", "-C", "luvia-handshake", "-f", str(key_path)])
+        if not check(generated.returncode == 0, "generated isolated device key", generated.stderr):
+            return 1
+        paired = subprocess.run(
+            [str(host_bin), "pair", "--name", "handshake", "--role", "observer",
+             "--key", (root / "device.pub").read_text().strip(), "--json"],
+            capture_output=True, text=True, env=env,
+        )
+        if not check(paired.returncode == 0, "paired inside the temporary host state", paired.stderr[-1000:]):
+            return 1
+        payload = decode_pairing_code(json.loads(paired.stdout)["code"])
+        bridge = subprocess.Popen(
+            [str(host_bin), "bridge"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
+        )
+        assert bridge.stdout and bridge.stdin
+        hello = _read_line(bridge.stdout)
+        parsed = json.loads(hello)
+        if not check(parsed.get("type") == "hello" and parsed.get("host_id") == payload["host_id"],
+                     "host sends Hello before any client frame", hello[:300]):
+            return 1
+        nonce = base64.urlsafe_b64decode(parsed["nonce"] + "=" * (-len(parsed["nonce"]) % 4))
+        message = bytearray(b"luvia-auth-v1")
+        for value in (payload["host_id"].encode(), nonce, payload["device_id"].encode()):
+            if value is not nonce:
+                message.extend(len(value).to_bytes(4, "big"))
+            message.extend(value)
+        signature = load_ssh_private_key(key_path.read_bytes(), password=None).sign(bytes(message))
+        prove = {"type": "prove", "device_id": payload["device_id"],
+                 "sig": base64.urlsafe_b64encode(signature).decode().rstrip("=")}
+        bridge.stdin.write((json.dumps(prove) + "\n").encode())
+        bridge.stdin.flush()
+        ack = json.loads(_read_line(bridge.stdout))
+        if not check(ack.get("type") == "ok", "signed Prove is accepted", json.dumps(ack)[:300]):
+            return 1
+        bridge.stdin.write(b'{"version":1,"operation":"open","session":"default"}\n')
+        bridge.stdin.flush()
+        opened = json.loads(_read_line(bridge.stdout))
+        return 0 if check("error" in opened or opened.get("status") == "ready",
+                          "open is answered only after the device proof", json.dumps(opened)[:300]) else 1
+    finally:
+        if "bridge" in locals():
+            bridge.kill()
+            bridge.wait(timeout=5)
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def _read_line(stream, timeout: float = 10.0) -> str:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if select.select([stream], [], [], deadline - time.time())[0]:
+            line = stream.readline()
+            if not line:
+                raise EOFError("bridge closed before a frame")
+            if line.strip():
+                return line.decode()
+    raise TimeoutError("bridge sent no frame")
+
+
 def main() -> int:
+    if "--self-test" in sys.argv[1:]:
+        return verify_isolated_handshake()
     user = os.environ.get("USER") or os.getlogin()
     backup = None
     device_id = None
@@ -242,8 +311,16 @@ def main() -> int:
             check(decode_pairing_code(again["code"]).get("device_id") == payload.get("device_id"),
                   "pair-code payload matches the original grant")
 
+        adapter = REPO / "target" / "release" / "examples" / "e2e-bridge"
+        built = run(["cargo", "build", "--release", "-p", "luvia-transport",
+                     "--example", "e2e-bridge"], cwd=REPO)
+        if not check(built.returncode == 0, "built phone transport adapter", built.stderr[-3000:]):
+            return 1
+        command = [str(adapter), str(key_path), payload["user"], str(payload["port"]),
+                   host_id, device_id, *payload["hk"]]
+
         phase("Happy path over real SSH")
-        with Bridge(key_path, user, int(payload["port"])) as bridge:
+        with Bridge(command) as bridge:
             ready = open_session(bridge)
             if not check(ready is not None and ready.get("status") == "ready",
                          "bridge prelude accepted the open",
@@ -261,7 +338,7 @@ def main() -> int:
 
         # session.snapshot is the F1 regression guard: it requires the admin scope, so a
         # bridge that mints only the role's scopes gets `forbidden` here.
-        with Bridge(key_path, user, int(payload["port"])) as bridge:
+        with Bridge(command) as bridge:
             open_session(bridge)
             bridge.send({"id": "1", "method": "session.snapshot", "params": {}})
             snap = bridge.recv()
@@ -276,7 +353,7 @@ def main() -> int:
                 check(isinstance(r.get("workspaces"), list), "snapshot carries workspaces")
                 snapshot_seq = r.get("event_sequence")
 
-        with Bridge(key_path, user, int(payload["port"])) as bridge:
+        with Bridge(command) as bridge:
             open_session(bridge)
             bridge.send({"id": "1", "method": "events.subscribe", "params": {}})
             ack = bridge.recv()
@@ -289,7 +366,7 @@ def main() -> int:
         # Resuming from the sequence the snapshot just reported must work. Asking
         # for sequence 1 must NOT: a long-lived server has already discarded that
         # history, and Luvus is required to say so rather than silently skipping.
-        with Bridge(key_path, user, int(payload["port"])) as bridge:
+        with Bridge(command) as bridge:
             open_session(bridge)
             bridge.send({"id": "1", "method": "events.subscribe",
                          "params": {"after_sequence": snapshot_seq}})
@@ -298,7 +375,7 @@ def main() -> int:
                   "events.subscribe resumes from the snapshot's event_sequence",
                   json.dumps(ack)[:400])
 
-        with Bridge(key_path, user, int(payload["port"])) as bridge:
+        with Bridge(command) as bridge:
             open_session(bridge)
             bridge.send({"id": "1", "method": "events.subscribe",
                          "params": {"after_sequence": 1}})
@@ -312,7 +389,7 @@ def main() -> int:
                   json.dumps(ack)[:400])
 
         phase("Gating: the bridge must refuse what the role does not grant")
-        with Bridge(key_path, user, int(payload["port"])) as bridge:
+        with Bridge(command) as bridge:
             open_session(bridge)
             bridge.send({"id": "1", "method": "server.stop", "params": {}})
             denied = bridge.recv()
@@ -320,7 +397,7 @@ def main() -> int:
                   "an admin method the role does not grant is denied",
                   json.dumps(denied)[:400])
 
-        with Bridge(key_path, user, int(payload["port"])) as bridge:
+        with Bridge(command) as bridge:
             open_session(bridge)
             bridge.send({"id": "1", "method": "no.such.method", "params": {}})
             denied = bridge.recv()
@@ -328,7 +405,7 @@ def main() -> int:
                   "an unknown method is denied by default",
                   json.dumps(denied)[:400])
 
-        with Bridge(key_path, user, int(payload["port"])) as bridge:
+        with Bridge(command) as bridge:
             open_session(bridge)
             bridge.send({"id": "1", "method": "uhp.capabilities", "params": {},
                          "auth": "luv_tok_forged"})
@@ -340,7 +417,7 @@ def main() -> int:
 
         # The per-frame gating regression guard: the first frame is legitimate, so a
         # bridge that only gates the first frame would forward the second one.
-        with Bridge(key_path, user, int(payload["port"])) as bridge:
+        with Bridge(command) as bridge:
             open_session(bridge)
             bridge.send({"id": "1", "method": "uhp.capabilities", "params": {}})
             first = bridge.recv()
