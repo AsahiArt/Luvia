@@ -5,12 +5,16 @@ import tech.asahiart.luvia.Failure
 import tech.asahiart.luvia.LuviaSession
 import tech.asahiart.luvia.Outcome
 import tech.asahiart.luvia.ReviewLine
+import tech.asahiart.luvia.ReviewNote
 import tech.asahiart.luvia.UhpMethods
 import tech.asahiart.luvia.UnconfirmedKind
 import tech.asahiart.luvia.isLostMutation
 import tech.asahiart.luvia.userMessage
 
 internal class ReviewBoard(private val ctx: UhpContext) {
+    private var listedNotes: List<ReviewNote>? = null
+    private var reviewBaseline: ReviewBaseline? = null
+
     fun load() {
         ctx.launch {
             val session = ctx.session()
@@ -44,7 +48,10 @@ internal class ReviewBoard(private val ctx: UhpContext) {
             val notes =
                 if (session.supports(UhpMethods.DIFF_NOTE_LIST)) {
                     when (val result = session.listReviewNotes()) {
-                        is Outcome.Ok -> result.value
+                        is Outcome.Ok -> {
+                            listedNotes = result.value
+                            result.value
+                        }
                         is Outcome.Err -> emptyList()
                     }
                 } else {
@@ -114,10 +121,12 @@ internal class ReviewBoard(private val ctx: UhpContext) {
         if (!session.supports(UhpMethods.DIFF_NOTE_ADD)) return
         val trimmed = body.trim()
         if (trimmed.isEmpty()) return
+        val baseline = reviewBaseline(UnconfirmedKind.AddReviewNote, body = trimmed, file = file)
         ctx.update { it.copy(review = it.review.copy(sending = true, errorText = null)) }
         ctx.launch {
             when (val result = session.addReviewNote(file = file, line = line, body = trimmed, layer = layer)) {
                 is Outcome.Ok -> {
+                    reviewBaseline = null
                     ctx.update {
                         it.copy(
                             review = it.review.copy(
@@ -130,21 +139,21 @@ internal class ReviewBoard(private val ctx: UhpContext) {
                     }
                     refreshNotes(ctx.value().review.selectedPath)
                 }
-                is Outcome.Err -> applyMutationFailure(UnconfirmedKind.AddReviewNote, result.failure)
+                is Outcome.Err -> applyMutationFailure(UnconfirmedKind.AddReviewNote, result.failure, baseline)
             }
         }
     }
 
     fun resolve(id: String) {
-        mutate(UhpMethods.DIFF_NOTE_RESOLVE, UnconfirmedKind.ResolveReviewNote) { it.resolveReviewNote(id) }
+        mutate(id, UhpMethods.DIFF_NOTE_RESOLVE, UnconfirmedKind.ResolveReviewNote) { it.resolveReviewNote(id) }
     }
 
     fun reopen(id: String) {
-        mutate(UhpMethods.DIFF_NOTE_REOPEN, UnconfirmedKind.ReopenReviewNote) { it.reopenReviewNote(id) }
+        mutate(id, UhpMethods.DIFF_NOTE_REOPEN, UnconfirmedKind.ReopenReviewNote) { it.reopenReviewNote(id) }
     }
 
     fun remove(id: String) {
-        mutate(UhpMethods.DIFF_NOTE_REMOVE, UnconfirmedKind.RemoveReviewNote) { it.removeReviewNote(id) }
+        mutate(id, UhpMethods.DIFF_NOTE_REMOVE, UnconfirmedKind.RemoveReviewNote) { it.removeReviewNote(id) }
     }
 
     fun send(to: String) {
@@ -152,10 +161,12 @@ internal class ReviewBoard(private val ctx: UhpContext) {
         val state = ctx.value()
         if (!state.canMutate || state.review.sending || state.review.unconfirmed != null) return
         if (!session.supports(UhpMethods.DIFF_NOTE_SEND)) return
+        val baseline = reviewBaseline(UnconfirmedKind.SendNotes, sendTo = to)
         ctx.update { it.copy(review = it.review.copy(sending = true, errorText = null)) }
         ctx.launch {
             when (val result = session.sendReviewNotes(to, allOpen = true)) {
                 is Outcome.Ok -> {
+                    reviewBaseline = null
                     ctx.update {
                         it.copy(
                             review = it.review.copy(
@@ -168,25 +179,36 @@ internal class ReviewBoard(private val ctx: UhpContext) {
                     }
                     refreshNotes(ctx.value().review.selectedPath)
                 }
-                is Outcome.Err -> applyMutationFailure(UnconfirmedKind.SendNotes, result.failure)
+                is Outcome.Err -> applyMutationFailure(UnconfirmedKind.SendNotes, result.failure, baseline)
             }
         }
     }
 
     fun check() {
+        val pending = ctx.value().review.unconfirmed
+        val baseline = reviewBaseline
         ctx.launch {
             val session = ctx.session()
             if (session == null) {
                 ctx.update { it.copy(review = it.review.copy(errorText = NOT_CONNECTED)) }
                 return@launch
             }
-            if (refreshNotes(ctx.value().review.selectedPath)) {
-                ctx.update { it.copy(review = it.review.copy(unconfirmed = null, sending = false)) }
+            // All notes, not the open file: send records deliveries on every open note.
+            if (!refreshNotes(file = null)) return@launch
+            val observed = listedNotes
+            if (pending == null || baseline == null || observed == null) return@launch
+            if (ctx.value().review.unconfirmed != pending) return@launch
+            if (!reviewMutationObserved(baseline, observed)) return@launch
+            reviewBaseline = null
+            ctx.update {
+                if (it.review.unconfirmed != pending) it
+                else it.copy(review = it.review.copy(unconfirmed = null, sending = false, errorText = null))
             }
         }
     }
 
     private fun mutate(
+        noteId: String,
         method: String,
         kind: UnconfirmedKind,
         call: suspend (LuviaSession) -> Outcome<*>,
@@ -195,16 +217,18 @@ internal class ReviewBoard(private val ctx: UhpContext) {
         val state = ctx.value()
         if (!state.canMutate || state.review.sending || state.review.unconfirmed != null) return
         if (!session.supports(method)) return
+        val baseline = reviewBaseline(kind, noteId = noteId)
         ctx.update { it.copy(review = it.review.copy(sending = true, errorText = null)) }
         ctx.launch {
             when (val result = call(session)) {
                 is Outcome.Ok -> {
+                    reviewBaseline = null
                     ctx.update {
                         it.copy(review = it.review.copy(sending = false, unconfirmed = null, errorText = null))
                     }
                     refreshNotes(ctx.value().review.selectedPath)
                 }
-                is Outcome.Err -> applyMutationFailure(kind, result.failure)
+                is Outcome.Err -> applyMutationFailure(kind, result.failure, baseline)
             }
         }
     }
@@ -241,6 +265,7 @@ internal class ReviewBoard(private val ctx: UhpContext) {
         if (!session.supports(UhpMethods.DIFF_NOTE_LIST)) return false
         return when (val result = session.listReviewNotes(file = file)) {
             is Outcome.Ok -> {
+                listedNotes = result.value
                 ctx.update {
                     it.copy(
                         review = it.review.copy(
@@ -258,16 +283,35 @@ internal class ReviewBoard(private val ctx: UhpContext) {
         }
     }
 
-    private fun applyMutationFailure(kind: UnconfirmedKind, failure: Failure) {
-        ctx.update {
-            it.copy(
-                review =
-                    if (failure.isLostMutation()) {
-                        it.review.copy(sending = false, unconfirmed = kind, errorText = null)
-                    } else {
-                        it.review.copy(sending = false, errorText = failure.userMessage())
-                    },
-            )
+    private fun reviewBaseline(
+        kind: UnconfirmedKind,
+        noteId: String? = null,
+        body: String? = null,
+        file: String? = null,
+        sendTo: String? = null,
+    ): ReviewBaseline? {
+        val notes = listedNotes ?: return null
+        return ReviewBaseline(
+            kind = kind,
+            notes = notes,
+            noteId = noteId,
+            body = body,
+            file = file,
+            sendTo = sendTo,
+        )
+    }
+
+    private fun applyMutationFailure(kind: UnconfirmedKind, failure: Failure, baseline: ReviewBaseline?) {
+        if (failure.isLostMutation()) {
+            reviewBaseline = baseline
+            ctx.update {
+                it.copy(review = it.review.copy(sending = false, unconfirmed = kind, errorText = null))
+            }
+        } else {
+            reviewBaseline = null
+            ctx.update {
+                it.copy(review = it.review.copy(sending = false, errorText = failure.userMessage()))
+            }
         }
     }
 }

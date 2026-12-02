@@ -26,6 +26,7 @@ import kotlin.time.Clock
 internal class AgentBoard(private val ctx: UhpContext) {
     private var previewJob: Job? = null
     private var lastWorkingPreviewMs: Long = 0L
+    private var agentBaseline: AgentBaseline? = null
 
     fun applyRuntime(runtime: HostRuntime) {
         val session = ctx.session()
@@ -289,20 +290,43 @@ internal class AgentBoard(private val ctx: UhpContext) {
         if (!session.supports(UhpMethods.AGENT_PROMPT)) return false
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return false
+        val baseline =
+            AgentBaseline(
+                contentRevision = state.agentDetail.transcript?.contentRevision,
+                text = state.agentDetail.transcript?.text,
+            )
         updatePane(paneId) { it.copy(sending = true, errorText = null, timeline = it.timeline.recordMine(trimmed)) }
         ctx.launch {
             when (val result = session.promptAgent(paneId, trimmed, wait = false)) {
                 is Outcome.Ok -> {
-                    updatePane(paneId) { detail ->
-                        detail.copy(
-                            sending = false,
-                            unconfirmed = null,
-                            draft = if (detail.draft.trim() == trimmed) "" else detail.draft,
-                        )
+                    if (result.value.evidence == "timeout") {
+                        agentBaseline =
+                            AgentBaseline(
+                                contentRevision = result.value.baselineRevision,
+                                text = baseline.text,
+                            )
+                        updatePane(paneId) {
+                            it.copy(
+                                sending = false,
+                                unconfirmed = UnconfirmedKind.AgentPrompt,
+                                errorText = null,
+                                timeline = it.timeline.markLastUnconfirmed(),
+                            )
+                        }
+                        loadDetail(paneId)
+                    } else {
+                        agentBaseline = null
+                        updatePane(paneId) { detail ->
+                            detail.copy(
+                                sending = false,
+                                unconfirmed = null,
+                                draft = if (detail.draft.trim() == trimmed) "" else detail.draft,
+                            )
+                        }
+                        loadDetail(paneId)
                     }
-                    loadDetail(paneId)
                 }
-                is Outcome.Err -> applyMutationFailure(paneId, UnconfirmedKind.AgentPrompt, result.failure)
+                is Outcome.Err -> applyMutationFailure(paneId, UnconfirmedKind.AgentPrompt, result.failure, baseline)
             }
         }
         return true
@@ -316,6 +340,11 @@ internal class AgentBoard(private val ctx: UhpContext) {
         if (!session.supports(UhpMethods.AGENT_KEYS)) return
         if (keys.isEmpty()) return
         val label = keys.joinToString(" ") { it.wire }
+        val baseline =
+            AgentBaseline(
+                contentRevision = state.agentDetail.transcript?.contentRevision,
+                text = state.agentDetail.transcript?.text,
+            )
         updatePane(paneId) { it.copy(sending = true, errorText = null, timeline = it.timeline.recordMine("⌨ $label")) }
         ctx.launch {
             val fence = state.agentDetail.transcript
@@ -330,16 +359,19 @@ internal class AgentBoard(private val ctx: UhpContext) {
                     )
             ) {
                 is Outcome.Ok -> {
+                    agentBaseline = null
                     updatePane(paneId) { it.copy(sending = false, unconfirmed = null) }
                     loadDetail(paneId)
                 }
-                is Outcome.Err -> applyMutationFailure(paneId, UnconfirmedKind.AgentKeys, result.failure)
+                is Outcome.Err -> applyMutationFailure(paneId, UnconfirmedKind.AgentKeys, result.failure, baseline)
             }
         }
     }
 
     fun check() {
         val paneId = ctx.value().agentDetail.paneId ?: return
+        val pending = ctx.value().agentDetail.unconfirmed
+        val baseline = agentBaseline
         ctx.launch {
             val session = ctx.session()
             if (session == null) {
@@ -352,8 +384,16 @@ internal class AgentBoard(private val ctx: UhpContext) {
                 }
                 return@launch
             }
-            if (loadDetail(paneId)) {
-                updatePane(paneId) { it.copy(unconfirmed = null) }
+            if (!loadDetail(paneId)) return@launch
+            if (pending == null || baseline == null) return@launch
+            val detail = ctx.value().agentDetail
+            if (detail.paneId != paneId || detail.unconfirmed != pending) return@launch
+            val transcript = detail.transcript
+            if (!agentMutationObserved(baseline, transcript?.contentRevision, transcript?.text)) return@launch
+            agentBaseline = null
+            updatePane(paneId) { current ->
+                if (current.unconfirmed != pending) current
+                else current.copy(unconfirmed = null, sending = false, errorText = null)
             }
         }
     }
@@ -485,11 +525,25 @@ internal class AgentBoard(private val ctx: UhpContext) {
         return readOk && applied
     }
 
-    private fun applyMutationFailure(paneId: String, kind: UnconfirmedKind, failure: Failure) {
-        updatePane(paneId) {
-            if (failure.isLostMutation()) {
-                it.copy(sending = false, unconfirmed = kind, errorText = null, timeline = it.timeline.markLastUnconfirmed())
-            } else {
+    private fun applyMutationFailure(
+        paneId: String,
+        kind: UnconfirmedKind,
+        failure: Failure,
+        baseline: AgentBaseline,
+    ) {
+        if (failure.isLostMutation()) {
+            agentBaseline = baseline
+            updatePane(paneId) {
+                it.copy(
+                    sending = false,
+                    unconfirmed = kind,
+                    errorText = null,
+                    timeline = it.timeline.markLastUnconfirmed(),
+                )
+            }
+        } else {
+            agentBaseline = null
+            updatePane(paneId) {
                 it.copy(sending = false, errorText = failure.userMessage(), timeline = it.timeline.dropLastMine())
             }
         }

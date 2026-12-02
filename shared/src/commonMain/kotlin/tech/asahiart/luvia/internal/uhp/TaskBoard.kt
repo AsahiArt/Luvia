@@ -4,7 +4,11 @@ import tech.asahiart.luvia.Failure
 import tech.asahiart.luvia.HostUhpState
 import tech.asahiart.luvia.LuviaSession
 import tech.asahiart.luvia.Outcome
+import tech.asahiart.luvia.Task
 import tech.asahiart.luvia.TaskMutationResult
+import tech.asahiart.luvia.TaskStatus
+import tech.asahiart.luvia.TaskSummary
+import tech.asahiart.luvia.internal.parseTaskStatus
 import tech.asahiart.luvia.UhpMethods
 import tech.asahiart.luvia.UnconfirmedKind
 import tech.asahiart.luvia.claimTask
@@ -13,6 +17,9 @@ import tech.asahiart.luvia.isLostMutation
 import tech.asahiart.luvia.userMessage
 
 internal class TaskBoard(private val ctx: UhpContext) {
+    private var listedTasks: List<TaskSummary>? = null
+    private var taskBaseline: TaskBaseline? = null
+
     fun load() {
         ctx.launch { refresh() }
     }
@@ -52,6 +59,14 @@ internal class TaskBoard(private val ctx: UhpContext) {
         ctx.launch {
             val current = ctx.value()
             val ifRevision = current.tasks.boardRevision
+            val baseline =
+                taskBaseline(
+                    kind = UnconfirmedKind.AddTask,
+                    taskId = null,
+                    revision = ifRevision,
+                    status = null,
+                    title = trimmed,
+                )
             when (
                 val result =
                     session.addTask(
@@ -62,6 +77,7 @@ internal class TaskBoard(private val ctx: UhpContext) {
                     )
             ) {
                 is Outcome.Ok -> {
+                    taskBaseline = null
                     val task = result.value.task
                     ctx.update { current ->
                         val revisions =
@@ -81,7 +97,7 @@ internal class TaskBoard(private val ctx: UhpContext) {
                     }
                     refresh()
                 }
-                is Outcome.Err -> applyMutationFailure(UnconfirmedKind.AddTask, null, result.failure)
+                is Outcome.Err -> applyMutationFailure(UnconfirmedKind.AddTask, null, result.failure, baseline)
             }
         }
     }
@@ -94,10 +110,12 @@ internal class TaskBoard(private val ctx: UhpContext) {
         ctx.update { it.copy(tasks = it.tasks.copy(mutating = true, errorText = null, boardChanged = false)) }
         ctx.launch {
             var ifRevision = ctx.value().tasks.revisions[taskId]
+            var baselineStatus = listedTaskStatus(taskId)
             if (ifRevision == null && session.supports(UhpMethods.TASK_GET)) {
                 when (val got = session.getTask(taskId)) {
                     is Outcome.Ok -> {
                         ifRevision = got.value.revision
+                        baselineStatus = got.value.task.status
                         ctx.update { current ->
                             current.copy(
                                 tasks = current.tasks.copy(
@@ -108,13 +126,26 @@ internal class TaskBoard(private val ctx: UhpContext) {
                         }
                     }
                     is Outcome.Err -> {
-                        applyMutationFailure(UnconfirmedKind.CompleteTask, taskId, got.failure)
+                        // The read failed before the write. Do not lock Unconfirmed; the user may retry.
+                        ctx.update {
+                            it.copy(
+                                tasks = it.tasks.copy(mutating = false, errorText = got.failure.userMessage()),
+                            )
+                        }
                         return@launch
                     }
                 }
             }
+            val baseline =
+                taskBaseline(
+                    kind = UnconfirmedKind.CompleteTask,
+                    taskId = taskId,
+                    revision = ifRevision,
+                    status = baselineStatus,
+                )
             when (val result = session.completeTask(taskId, ifRevision)) {
                 is Outcome.Ok -> {
+                    taskBaseline = null
                     ctx.update { current ->
                         current.copy(
                             tasks = current.tasks.copy(
@@ -130,7 +161,8 @@ internal class TaskBoard(private val ctx: UhpContext) {
                     }
                     refresh()
                 }
-                is Outcome.Err -> applyMutationFailure(UnconfirmedKind.CompleteTask, taskId, result.failure)
+                is Outcome.Err ->
+                    applyMutationFailure(UnconfirmedKind.CompleteTask, taskId, result.failure, baseline)
             }
         }
     }
@@ -142,11 +174,19 @@ internal class TaskBoard(private val ctx: UhpContext) {
         if (!session.supports(UhpMethods.TASK_RETRY)) return
         ctx.update { it.copy(tasks = it.tasks.copy(mutating = true, errorText = null, boardChanged = false)) }
         ctx.launch {
+            val baseline =
+                taskBaseline(
+                    kind = UnconfirmedKind.RetryTask,
+                    taskId = taskId,
+                    revision = ctx.value().tasks.revisions[taskId],
+                    status = listedTaskStatus(taskId),
+                )
             when (
                 val result =
                     session.retryTask(taskId, workspaceId = activeWorkspaceId(ctx.value()))
             ) {
                 is Outcome.Ok -> {
+                    taskBaseline = null
                     ctx.update { current ->
                         current.copy(
                             tasks = current.tasks.copy(
@@ -161,7 +201,7 @@ internal class TaskBoard(private val ctx: UhpContext) {
                     }
                     refresh()
                 }
-                is Outcome.Err -> applyMutationFailure(UnconfirmedKind.RetryTask, taskId, result.failure)
+                is Outcome.Err -> applyMutationFailure(UnconfirmedKind.RetryTask, taskId, result.failure, baseline)
             }
         }
     }
@@ -181,6 +221,8 @@ internal class TaskBoard(private val ctx: UhpContext) {
 
     fun check() {
         val taskId = ctx.value().tasks.unconfirmedTaskId
+        val pending = ctx.value().tasks.unconfirmed
+        val baseline = taskBaseline
         ctx.launch {
             val session = ctx.session()
             if (session == null) {
@@ -189,10 +231,27 @@ internal class TaskBoard(private val ctx: UhpContext) {
                 }
                 return@launch
             }
-            var verified = false
-            if (taskId != null && session.supports(UhpMethods.TASK_GET)) {
+            val canGet = taskId != null && session.supports(UhpMethods.TASK_GET)
+            val canList = session.supports(UhpMethods.TASK_LIST)
+            if (pending != null && !canGet && !canList) {
+                val message =
+                    if (taskId != null) {
+                        "The host does not support task.get or task.list."
+                    } else {
+                        "The host does not support task.list."
+                    }
+                ctx.update { it.copy(tasks = it.tasks.copy(errorText = message)) }
+                return@launch
+            }
+            var notFound = false
+            var fetched: Task? = null
+            var fetchedRevision: Long? = null
+            var getFailed = false
+            if (canGet && taskId != null) {
                 when (val got = session.getTask(taskId)) {
                     is Outcome.Ok -> {
+                        fetched = got.value.task
+                        fetchedRevision = got.value.revision
                         ctx.update { current ->
                             current.copy(
                                 tasks = current.tasks.copy(
@@ -201,27 +260,43 @@ internal class TaskBoard(private val ctx: UhpContext) {
                                 ),
                             )
                         }
-                        verified = true
                     }
                     is Outcome.Err ->
-                        ctx.update { it.copy(tasks = it.tasks.copy(errorText = got.failure.userMessage())) }
+                        if (got.failure is Failure.NotFound) {
+                            notFound = true
+                        } else {
+                            getFailed = true
+                            ctx.update { it.copy(tasks = it.tasks.copy(errorText = got.failure.userMessage())) }
+                        }
                 }
             }
-            val listed = refresh()
-            if (verified || listed) {
-                ctx.update {
-                    it.copy(tasks = it.tasks.copy(unconfirmed = null, unconfirmedTaskId = null, mutating = false))
+            val listed = refresh(preserveUserState = getFailed)
+            if (pending == null || baseline == null) return@launch
+            if (ctx.value().tasks.unconfirmed != pending) return@launch
+            val observed =
+                taskMutationObserved(
+                    baseline,
+                    TaskObservation(
+                        task = fetched,
+                        revision = fetchedRevision,
+                        notFound = notFound,
+                        listed = if (listed) listedTasks else null,
+                    ),
+                )
+            if (!observed) return@launch
+            taskBaseline = null
+            ctx.update {
+                if (it.tasks.unconfirmed != pending) it
+                else {
+                    it.copy(
+                        tasks = it.tasks.copy(
+                            unconfirmed = null,
+                            unconfirmedTaskId = null,
+                            mutating = false,
+                            errorText = null,
+                        ),
+                    )
                 }
-            } else if (!session.supports(UhpMethods.TASK_LIST) &&
-                (taskId == null || !session.supports(UhpMethods.TASK_GET))
-            ) {
-                val message =
-                    if (taskId != null) {
-                        "The host does not support task.get or task.list."
-                    } else {
-                        "The host does not support task.list."
-                    }
-                ctx.update { it.copy(tasks = it.tasks.copy(errorText = message)) }
             }
         }
     }
@@ -239,10 +314,12 @@ internal class TaskBoard(private val ctx: UhpContext) {
         ctx.update { it.copy(tasks = it.tasks.copy(mutating = true, errorText = null, boardChanged = false)) }
         ctx.launch {
             var ifRevision = ctx.value().tasks.revisions[taskId]
+            var baselineStatus = listedTaskStatus(taskId)
             if (ifRevision == null && session.supports(UhpMethods.TASK_GET)) {
                 when (val got = session.getTask(taskId)) {
                     is Outcome.Ok -> {
                         ifRevision = got.value.revision
+                        baselineStatus = got.value.task.status
                         ctx.update { current ->
                             current.copy(
                                 tasks = current.tasks.copy(
@@ -253,13 +330,19 @@ internal class TaskBoard(private val ctx: UhpContext) {
                         }
                     }
                     is Outcome.Err -> {
-                        applyMutationFailure(kind, taskId, got.failure)
+                        ctx.update {
+                            it.copy(
+                                tasks = it.tasks.copy(mutating = false, errorText = got.failure.userMessage()),
+                            )
+                        }
                         return@launch
                     }
                 }
             }
+            val baseline = taskBaseline(kind, taskId, ifRevision, baselineStatus)
             when (val result = call(session, ifRevision)) {
                 is Outcome.Ok -> {
+                    taskBaseline = null
                     ctx.update { current ->
                         current.copy(
                             tasks = current.tasks.copy(
@@ -275,7 +358,7 @@ internal class TaskBoard(private val ctx: UhpContext) {
                     }
                     refresh()
                 }
-                is Outcome.Err -> applyMutationFailure(kind, taskId, result.failure)
+                is Outcome.Err -> applyMutationFailure(kind, taskId, result.failure, baseline)
             }
         }
     }
@@ -301,6 +384,7 @@ internal class TaskBoard(private val ctx: UhpContext) {
         }
         return when (val result = session.listTasks()) {
             is Outcome.Ok -> {
+                listedTasks = result.value
                 ctx.update { it.copy(tasks = it.tasks.copy(tasks = result.value, loading = false)) }
                 true
             }
@@ -320,8 +404,33 @@ internal class TaskBoard(private val ctx: UhpContext) {
         tech.asahiart.luvia.internal.uhp.activeWorkspaceId(state)
 
 
-    private fun applyMutationFailure(kind: UnconfirmedKind, taskId: String?, failure: Failure) {
+    private fun listedTaskStatus(taskId: String): TaskStatus? =
+        listedTasks?.firstOrNull { it.id == taskId }?.status?.let(::parseTaskStatus)
+
+    private fun taskBaseline(
+        kind: UnconfirmedKind,
+        taskId: String?,
+        revision: Long?,
+        status: TaskStatus?,
+        title: String? = null,
+    ): TaskBaseline =
+        TaskBaseline(
+            kind = kind,
+            taskId = taskId,
+            revision = revision,
+            status = status,
+            title = title,
+            knownIds = listedTasks?.map { it.id }?.toSet(),
+        )
+
+    private fun applyMutationFailure(
+        kind: UnconfirmedKind,
+        taskId: String?,
+        failure: Failure,
+        baseline: TaskBaseline,
+    ) {
         if (failure is Failure.RevisionConflict) {
+            taskBaseline = null
             ctx.update {
                 val revisions =
                     if (taskId != null) {
@@ -342,20 +451,23 @@ internal class TaskBoard(private val ctx: UhpContext) {
             ctx.launch { refresh(preserveUserState = true) }
             return
         }
-        ctx.update {
-            it.copy(
-                tasks =
-                    if (failure.isLostMutation()) {
-                        it.tasks.copy(
-                            mutating = false,
-                            unconfirmed = kind,
-                            unconfirmedTaskId = taskId,
-                            errorText = null,
-                        )
-                    } else {
-                        it.tasks.copy(mutating = false, errorText = failure.userMessage())
-                    },
-            )
+        if (failure.isLostMutation()) {
+            taskBaseline = baseline
+            ctx.update {
+                it.copy(
+                    tasks = it.tasks.copy(
+                        mutating = false,
+                        unconfirmed = kind,
+                        unconfirmedTaskId = taskId,
+                        errorText = null,
+                    ),
+                )
+            }
+        } else {
+            taskBaseline = null
+            ctx.update {
+                it.copy(tasks = it.tasks.copy(mutating = false, errorText = failure.userMessage()))
+            }
         }
     }
 }
