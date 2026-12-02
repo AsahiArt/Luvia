@@ -33,6 +33,7 @@ extension AppModel {
     }
 
     func setWakeForApprovals(_ enabled: Bool) {
+        pushRegistrationError = nil
         isPushEnabled = enabled
         UserDefaults.standard.set(enabled, forKey: PushSettings.enabledKey)
         if enabled {
@@ -48,6 +49,7 @@ extension AppModel {
     }
 
     func didRegisterPushToken(_ deviceToken: Data) {
+        pushRegistrationError = nil
         let hex = deviceToken.map { String(format: "%02x", $0) }.joined()
         cachedPushToken = hex
         UserDefaults.standard.set(hex, forKey: PushSettings.tokenKey)
@@ -94,14 +96,24 @@ extension AppModel {
         manager.setPushRegistration(registration: registration)
     }
 
+    func didFailPushRegistration(_ reason: String) {
+        guard isPushEnabled else { return }
+        pushRegistrationError = reason
+    }
+
     private func requestPushAuthorizationAndRegister() {
-        let center = UNUserNotificationCenter.current()
         _Concurrency.Task {
-            let granted = try? await center.requestAuthorization(options: [.alert, .sound, .badge])
-            await MainActor.run {
-                if granted == true {
-                    UIApplication.shared.registerForRemoteNotifications()
+            do {
+                let granted = try await UNUserNotificationCenter.current()
+                    .requestAuthorization(options: [.alert, .sound, .badge])
+                guard isPushEnabled else { return }
+                guard granted else {
+                    didFailPushRegistration("请在系统设置中允许 Luvia 发送通知。")
+                    return
                 }
+                UIApplication.shared.registerForRemoteNotifications()
+            } catch {
+                didFailPushRegistration(error.localizedDescription)
             }
         }
     }

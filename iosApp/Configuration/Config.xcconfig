@@ -10,3 +10,6 @@ APP_GROUP_IDENTIFIER=group.$(APP_BUNDLE_IDENTIFIER)
 CURRENT_PROJECT_VERSION=1
 MARKETING_VERSION=0.1.0
 IPHONEOS_DEPLOYMENT_TARGET=17.0
+// Personal teams cannot provision APNs. A paid team switches this to
+// iosApp/Luvia.push.entitlements after enabling Push Notifications.
+LUVIA_APP_ENTITLEMENTS=iosApp/Luvia.entitlements

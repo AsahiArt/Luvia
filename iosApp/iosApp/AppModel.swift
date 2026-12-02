@@ -40,6 +40,7 @@ final class AppModel {
     var hasLiveSession = false
     var uhp = UhpSurfaceState()
     var isPushEnabled = false
+    var pushRegistrationError: String?
     var cachedPushToken: String?
     var pendingOpenAgentID: String?
     var pendingHostSection: HostSection?

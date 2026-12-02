@@ -5,6 +5,7 @@ import UserNotifications
 final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
     weak var model: AppModel?
     private var pendingUserInfo: [AnyHashable: Any]?
+    private var pendingRegistration: Result<Data, Error>?
 
     func application(
         _ application: UIApplication,
@@ -19,14 +20,27 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
     }
 
     func application(_ application: UIApplication, didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data) {
-        let model = model
-        _Concurrency.Task { @MainActor in
-            model?.didRegisterPushToken(deviceToken)
+        pendingRegistration = .success(deviceToken)
+        deliverRegistration()
+    }
+
+    func application(_ application: UIApplication, didFailToRegisterForRemoteNotificationsWithError error: Error) {
+        pendingRegistration = .failure(error)
+        deliverRegistration()
+    }
+
+    private func deliverRegistration() {
+        guard let model, let pendingRegistration else { return }
+        self.pendingRegistration = nil
+        switch pendingRegistration {
+        case .success(let token): model.didRegisterPushToken(token)
+        case .failure(let error): model.didFailPushRegistration(error.localizedDescription)
         }
     }
 
     func bind(_ model: AppModel) {
         self.model = model
+        deliverRegistration()
         flushPending()
     }
 

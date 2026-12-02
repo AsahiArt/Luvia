@@ -569,6 +569,10 @@ private struct SettingsForm: View {
                         get: { model.isPushEnabled },
                         set: { model.setWakeForApprovals($0) }
                     ))
+                    if let error = model.pushRegistrationError {
+                        Text("通知注册失败：\(error)")
+                            .foregroundStyle(.secondary)
+                    }
                 }
                 Section {
                     Button("取消配对", role: .destructive, action: onUnpair)

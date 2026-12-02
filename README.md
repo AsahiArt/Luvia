@@ -168,6 +168,8 @@ launchd: `ProgramArguments = ["/usr/local/bin/luvia-host", "watch"]`, `KeepAlive
 
 Self-host `luvia-relay` (same binary as hosted) with `LUVIA_RELAY_KEYS` and optional APNs/FCM env; the contract is [`docs/push-relay.md`](docs/push-relay.md).
 
+APNs provisioning requires a paid Apple Developer team. Personal teams reject the entitlement, so the default signing file does not request it and the app reports the registration failure in host settings. After enabling Push Notifications for the App ID, set `LUVIA_APP_ENTITLEMENTS=iosApp/Luvia.push.entitlements` in `iosApp/Configuration/Config.xcconfig`.
+
 
 ## Security model
 
