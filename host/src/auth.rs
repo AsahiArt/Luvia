@@ -615,6 +615,40 @@ mod tests {
     }
 
     #[test]
+    fn handshake_rejects_unknown_prove_fields_without_changing_the_grant() {
+        let (_dir, paths, grant, _signing) = paired(9, Role::Observer);
+        let (host_io, client_io) = UnixStream::pair().unwrap();
+        host_io
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        client_io
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let host_paths = paths.clone();
+        let host = thread::spawn(move || {
+            let mut read = BufReader::new(host_io.try_clone().unwrap());
+            let mut write = host_io;
+            handshake(&host_paths, &mut read, &mut write)
+        });
+        let mut client_read = BufReader::new(client_io.try_clone().unwrap());
+        let mut client_write = client_io;
+        let _ = frames::read_text_frame(&mut client_read, "hello").unwrap();
+        client_write
+            .write_all(br#"{"type":"prove","mode":"account","device_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","sig":"aa"}
+"#)
+            .unwrap();
+        let reply = frames::read_text_frame(&mut client_read, "auth").unwrap();
+        let err = host.join().unwrap().unwrap_err();
+        assert_eq!(err.code, "invalid_prove");
+        assert!(reply.contains("invalid_prove"));
+        assert!(err.message.contains("unknown field"));
+        assert_eq!(
+            crate::grant::load_grant(&paths, &grant.id).unwrap().role,
+            Role::Observer
+        );
+    }
+
+    #[test]
     fn handshake_round_trip_accepts_the_signed_nonce() {
         let (_dir, paths, grant, signing) = paired(6, Role::Controller);
         let expected_host = load_host_id(&paths).unwrap();

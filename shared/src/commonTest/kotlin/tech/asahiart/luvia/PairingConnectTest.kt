@@ -35,7 +35,10 @@ class PairingConnectTest {
         )
         val mismatch = Failure.Transport("host key mismatch: expected SHA256:a, actual SHA256:b")
         assertFalse(mismatch.isUnreachableTransport())
-        assertEquals("Host key changed. Re-pair this Host.", pairingConnectMessage(mismatch, listOf("10.0.0.1"), 22))
+        assertEquals(
+            "Host key changed. Sign in again and accept the new fingerprint. The saved row stays until you unpair it.",
+            pairingConnectMessage(mismatch, listOf("10.0.0.1"), 22),
+        )
         assertFalse(Failure.Transport("public-key authentication failed").isUnreachableTransport())
     }
 

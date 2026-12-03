@@ -12,6 +12,16 @@ public enum class HostRole {
     Controller,
 }
 
+/**
+ * How this phone is allowed to open the host.
+ * [DeviceGrant] is SSH publickey plus Prove. [TailnetAccount] is SSH `none`
+ * to `luvia-host account` and dials only a confirmed host-key pin.
+ */
+public enum class HostAccess {
+    DeviceGrant,
+    TailnetAccount,
+}
+
 public enum class ConnectionFreshness {
     Live,
     Stale,
@@ -97,6 +107,7 @@ public data class HostProfile(
     public val hostKeys: Set<String> = emptySet(),
     public val hints: List<String> = emptyList(),
     public val lastGood: String? = null,
+    public val access: HostAccess = HostAccess.DeviceGrant,
 )
 
 public data class HostCatalog(

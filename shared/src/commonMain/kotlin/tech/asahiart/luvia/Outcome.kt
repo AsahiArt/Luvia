@@ -70,6 +70,29 @@ public sealed class Failure {
         public val reason: String,
     ) : Failure()
 
+    /** `luvia3:` could not be decoded. The reason is not the invite bearer. */
+    public class InvalidInvite(
+        public val reason: String,
+    ) : Failure()
+
+    /**
+     * The host finished the invite without a profile. [code] is a fixed token
+     * (`unauthorized`, `expired`, `used`, `denied`, `timeout`, `rejected`,
+     * `duplicate_key`, `duplicate_name`, `failed`).
+     */
+    public class InviteFailed(
+        public val code: String,
+    ) : Failure()
+
+    /** Account connect was asked to run before a host-key pin was stored. */
+    public class HostKeyPinRequired : Failure()
+
+    /** `luvia-host account` answered discover with an error frame. */
+    public class AccountRejected(
+        public val code: String,
+        public val message: String,
+    ) : Failure()
+
     public class Closed : Failure()
 
     /**

@@ -14,6 +14,7 @@
 #[cfg(not(unix))]
 compile_error!("luvia-host supports macOS and Linux only; Windows is not supported");
 
+pub mod account;
 pub mod acp;
 pub mod audit;
 pub mod auth;
@@ -29,6 +30,7 @@ pub mod frames;
 pub mod grant;
 pub mod herdr;
 pub mod hostinfo;
+pub mod invite;
 pub mod paircode;
 pub mod paths;
 pub mod prelude;
@@ -36,6 +38,7 @@ pub mod push;
 pub mod role;
 pub mod shortcode;
 pub mod sshkey;
+pub mod termqr;
 pub mod uhp;
 pub mod unique_json;
 pub mod watch;

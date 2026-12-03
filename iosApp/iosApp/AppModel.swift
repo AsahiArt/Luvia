@@ -1,6 +1,7 @@
 import ActivityKit
 import Foundation
 import Observation
+import UIKit
 import LuviaShared
 
 @MainActor
@@ -57,6 +58,7 @@ final class AppModel {
         let vault = DeviceKeyVault(service: "tech.asahiart.luvia.device-keys")
         let scope = HostManagerScope()
         manager = HostManager(store: store, vault: vault, scope: scope)
+        manager.setAccountCheckUrlOpener(opener: TailscaleCheckOpener())
         uhpRegistry = HostUhpRegistry(manager: manager, scope: scope)
         let managerRef = manager
         readyTask = _Concurrency.Task { [weak self] in
@@ -228,6 +230,115 @@ final class AppModel {
         }
     }
 
+
+    /// Blank port means 22. Does not save the fingerprint.
+    func observeTailnetAccount(
+        address: String,
+        port: String,
+        username: String
+    ) async -> Result<ObservedAccountHost, UserFacingError> {
+        let trimmedPort = port.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parsed = Int32(trimmedPort.isEmpty ? "22" : trimmedPort)
+        guard let parsed, (1...65535).contains(parsed) else {
+            return .failure(UserFacingError(message: "SSH 端口必须在 1 到 65535 之间。"))
+        }
+        do {
+            let outcome = try await manager.observeTailnetAccount(
+                address: address,
+                port: parsed,
+                username: username,
+                timeoutMs: PhoneFlowsKt.accountObserveTimeoutMaxMs()
+            )
+            switch onEnum(of: outcome) {
+            case .ok(let ok):
+                guard let observed = ok.value else {
+                    return .failure(UserFacingError(message: "没有读到这台电脑的指纹。"))
+                }
+                return .success(observed)
+            case .err(let err):
+                return .failure(UserFacingError(message: FailureText.describe(err.failure)))
+            }
+        } catch {
+            return .failure(UserFacingError(message: error.localizedDescription))
+        }
+    }
+
+    /// Drops an accept or redeem that has not returned. A finished row stays.
+    func cancelInFlightInstall() {
+        manager.cancelInFlightInstall()
+    }
+
+    /// `confirmedFingerprint` is the full SHA256 string the user accepted, not the short display.
+    func confirmTailnetAccount(
+        observed: ObservedAccountHost,
+        confirmedFingerprint: String
+    ) async -> Result<HostProfile, UserFacingError> {
+        do {
+            let outcome = try await manager.confirmTailnetAccount(
+                observed: observed,
+                confirmedFingerprint: confirmedFingerprint,
+                openCheckUrl: TailscaleCheckOpener(),
+                timeoutMs: PhoneFlowsKt.accountConnectTimeoutMaxMs()
+            )
+            switch onEnum(of: outcome) {
+            case .ok(let ok):
+                guard let profile = ok.value else {
+                    return .failure(UserFacingError(message: "个人登录没有返回电脑。"))
+                }
+                return .success(profile)
+            case .err(let err):
+                return .failure(UserFacingError(message: FailureText.describe(err.failure)))
+            }
+        } catch {
+            return .failure(UserFacingError(message: error.localizedDescription))
+        }
+    }
+
+    func openPairedHost(_ profile: HostProfile) {
+        selectedHostID = profile.hostId
+        selectedSection = .agents
+        suppressAutoConnect.remove(profile.hostId)
+        autoConnectAttempted.insert(profile.hostId)
+        bindUhp(hostID: profile.hostId)
+        hostUhp()?.shown()
+    }
+
+    func beginInvite(deviceName: String) -> Result<InviteDraft, UserFacingError> {
+        switch onEnum(of: manager.beginInvite(deviceName: deviceName)) {
+        case .ok(let ok):
+            guard let draft = ok.value else {
+                return .failure(UserFacingError(message: "无法准备这台手机的密钥。"))
+            }
+            return .success(draft)
+        case .err(let err):
+            return .failure(UserFacingError(message: FailureText.describe(err.failure)))
+        }
+    }
+
+    /// `uri` is the scanned `luvia3:` text. Do not send a role.
+    func redeemDeviceInvite(
+        draft: InviteDraft,
+        uri: String
+    ) async -> Result<HostProfile, UserFacingError> {
+        do {
+            let outcome = try await manager.redeemDeviceInvite(
+                draft: draft,
+                uri: uri,
+                timeoutMs: PhoneFlowsKt.inviteRedeemTimeoutMaxMs()
+            )
+            switch onEnum(of: outcome) {
+            case .ok(let ok):
+                guard let profile = ok.value else {
+                    return .failure(UserFacingError(message: "邀请没有返回电脑。"))
+                }
+                return .success(profile)
+            case .err(let err):
+                return .failure(UserFacingError(message: FailureText.describe(err.failure)))
+            }
+        } catch {
+            return .failure(UserFacingError(message: error.localizedDescription))
+        }
+    }
 
     func connect(_ hostId: String) {
         suppressAutoConnect.remove(hostId)
@@ -1141,6 +1252,17 @@ extension AppModel {
         hostUhp()?.completeTask(taskId: id)
     }
 
+}
+
+/// Forwards a Tailscale check URL and returns. Other URLs are ignored.
+private final class TailscaleCheckOpener: NSObject, CheckUrlOpener {
+    func open(url: String) {
+        guard AccountInviteKt.isTailscaleLoginUrl(url: url),
+              let parsed = URL(string: url) else { return }
+        DispatchQueue.main.async {
+            UIApplication.shared.open(parsed, options: [:], completionHandler: nil)
+        }
+    }
 }
 
 private final class HostManagerScope: NSObject, Kotlinx_coroutines_coreCoroutineScope {

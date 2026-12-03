@@ -439,6 +439,7 @@ struct HostViewState: Identifiable, Hashable, Sendable {
     var paneTerminalIds: [String: String]
     var terminalPanes: [TerminalPaneChoiceItem]
     var workspaces: [WorkspaceItem]
+    var isTailnetAccount: Bool
 
     init(
         id: String,
@@ -463,7 +464,8 @@ struct HostViewState: Identifiable, Hashable, Sendable {
         backend: String = "luvus",
         paneTerminalIds: [String: String] = [:],
         terminalPanes: [TerminalPaneChoiceItem] = [],
-        workspaces: [WorkspaceItem] = []
+        workspaces: [WorkspaceItem] = [],
+        isTailnetAccount: Bool = false
     ) {
         self.id = id
         self.name = name
@@ -488,6 +490,7 @@ struct HostViewState: Identifiable, Hashable, Sendable {
         self.paneTerminalIds = paneTerminalIds
         self.terminalPanes = terminalPanes
         self.workspaces = workspaces
+        self.isTailnetAccount = isTailnetAccount
     }
 
     init(_ runtime: HostRuntime) {
@@ -577,7 +580,8 @@ struct HostViewState: Identifiable, Hashable, Sendable {
             backend: runtime.backend,
             paneTerminalIds: terminalIds,
             terminalPanes: terminalPanes,
-            workspaces: workspaceItems
+            workspaces: workspaceItems,
+            isTailnetAccount: profile.access == HostAccess.tailnetAccount
         )
     }
 
@@ -772,7 +776,7 @@ enum FailureText {
         case .transport(let value):
             return value.reason
         case .hostKeyMismatch(_):
-            return "\u{4e3b}\u{673a}\u{5bc6}\u{94a5}\u{53d8}\u{4e86}\u{3002}\u{8bf7}\u{91cd}\u{65b0}\u{914d}\u{5bf9}\u{3002}"
+            return "主机密钥变了。请重新登录并接受新指纹。已保存的一行会留到你取消配对。"
         case .closedBeforeBanner(_):
             return "主机拒绝了连接"
         case .handshakeFailed(_):
@@ -815,6 +819,29 @@ enum FailureText {
             return value.message
         case .serverBusy(let value):
             return value.message
+        case .invalidInvite(_):
+            return "这张邀请无效。请重新扫描 luvia3: 码。"
+        case .inviteFailed(let value):
+            switch value.code {
+            case "denied":
+                return "这台电脑拒绝了这台手机。"
+            case "timeout":
+                return "电脑没有在时限内确认这台手机。"
+            case "expired":
+                return "邀请已过期。请在电脑上重新运行 pair。"
+            case "used":
+                return "邀请已经用过。请在电脑上重新运行 pair。"
+            case "unauthorized":
+                return "邀请被拒绝。请扫描当前的码。"
+            case "duplicate_key", "duplicate_name":
+                return "这台手机已经配对过。"
+            default:
+                return "电脑没有完成配对。"
+            }
+        case .hostKeyPinRequired(_):
+            return "先确认这台电脑的 SSH 指纹，再连接。"
+        case .accountRejected(_):
+            return "这台电脑拒绝了个人登录。"
         }
     }
 
@@ -877,7 +904,7 @@ enum FailureText {
         }
         let lower = raw.lowercased()
         if lower.contains("host key") || lower.contains("re-pair") {
-            return "主机密钥变了。请重新配对。"
+            return "主机密钥变了。请重新登录并接受新指纹。已保存的一行会留到你取消配对。"
         }
         if lower.contains("authentication")
             || lower.contains("public-key")

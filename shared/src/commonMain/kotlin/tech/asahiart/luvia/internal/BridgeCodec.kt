@@ -5,6 +5,7 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import tech.asahiart.luvia.BridgeTransport
 import tech.asahiart.luvia.DiscoveredSession
+import tech.asahiart.luvia.HostRole
 
 internal const val BRIDGE_VERSION: Int = 1
 internal val SESSION_NAME = Regex("^[A-Za-z0-9._-]{1,64}$")
@@ -12,6 +13,12 @@ private val FORBIDDEN_PATH_KEYS = setOf("path", "socket", "socket_path", "endpoi
 
 internal data class BridgeDiscoverResult(
     val sessions: List<DiscoveredSession>,
+    val role: HostRole?,
+)
+
+internal data class BridgeOpenResult(
+    val backend: String,
+    val role: HostRole?,
 )
 
 internal fun encodeDiscoverRequest(): String =
@@ -43,9 +50,10 @@ internal fun decodeDiscoverResponse(text: String): BridgeDiscoverResult {
     if ("error" in obj) {
         throw bridgeError(obj)
     }
-    rejectUnknown(obj, setOf("version", "sessions"))
+    rejectUnknown(obj, setOf("version", "sessions", "role"))
     requireKeys(obj, setOf("version", "sessions"))
     requireVersion1(obj)
+    val role = bridgeRole(obj)
     val sessionsEl = obj["sessions"] as? kotlinx.serialization.json.JsonArray
         ?: throw CodecException(CodecException.Kind.Schema, "sessions must be an array")
     val sessions =
@@ -67,16 +75,16 @@ internal fun decodeDiscoverResponse(text: String): BridgeDiscoverResult {
                 backend = parseHostBackend(session.optionalString("backend")),
             )
         }
-    return BridgeDiscoverResult(sessions)
+    return BridgeDiscoverResult(sessions, role)
 }
 
-internal fun decodeOpenResponse(text: String, expectedSession: String): String {
+internal fun decodeOpenResponse(text: String, expectedSession: String): BridgeOpenResult {
     val obj = parseObject(text)
     rejectPathKeys(obj)
     if ("error" in obj) {
         throw bridgeError(obj)
     }
-    rejectUnknown(obj, setOf("version", "status", "session", "server"))
+    rejectUnknown(obj, setOf("version", "status", "session", "server", "role"))
     requireKeys(obj, setOf("version", "status", "session"))
     requireVersion1(obj)
     val status = obj.string("status")
@@ -87,8 +95,19 @@ internal fun decodeOpenResponse(text: String, expectedSession: String): String {
     if (session != expectedSession) {
         throw CodecException(CodecException.Kind.Schema, "opened session mismatch")
     }
-    return parseHostBackend(obj.optionalObject("server")?.optionalString("backend"))
+    return BridgeOpenResult(
+        backend = parseHostBackend(obj.optionalObject("server")?.optionalString("backend")),
+        role = bridgeRole(obj),
+    )
 }
+
+private fun bridgeRole(obj: JsonObject): HostRole? =
+    when (val role = obj.optionalString("role")) {
+        null -> null
+        "observer" -> HostRole.Observer
+        "controller" -> HostRole.Controller
+        else -> throw CodecException(CodecException.Kind.Schema, "bridge role must be observer or controller")
+    }
 
 
 private fun requireVersion1(obj: JsonObject) {

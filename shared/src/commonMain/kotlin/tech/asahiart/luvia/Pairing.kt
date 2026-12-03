@@ -211,7 +211,7 @@ private fun stringList(obj: JsonObject, key: String): List<String>? {
     return out
 }
 
-private fun isOpensshSha256Fingerprint(value: String): Boolean {
+internal fun isOpensshSha256Fingerprint(value: String): Boolean {
     if (!FINGERPRINT.matches(value)) return false
     val padded = value.substring(7) + "="
     val decoded = padded.decodeBase64() ?: return false

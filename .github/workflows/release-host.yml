@@ -38,6 +38,7 @@ jobs:
         with:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y qrencode
       - run: make check test-rust
 
   build:
@@ -123,8 +124,12 @@ jobs:
     needs: publish
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/') && !contains(github.ref_name, '-')
-    permissions: {}
+    permissions:
+      contents: read
     steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
           name: luvia-host-universal-apple-darwin
@@ -142,7 +147,6 @@ jobs:
 
           VERSION="${TAG#v}"
           ASSET="luvia-host-universal-apple-darwin.tar.gz"
-          ASSET_URL="https://github.com/AsahiArt/Luvia/releases/download/${TAG}/${ASSET}"
           SHA256="$(sha256sum "dist/${ASSET}" | awk '{print $1}')"
           EXPECTED="$(awk '{print $1}' "dist/${ASSET}.sha256")"
           if [ "${#SHA256}" -ne 64 ] || [ "${SHA256}" != "${EXPECTED}" ]; then
@@ -155,29 +159,8 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          VERSION="${VERSION}" URL="${ASSET_URL}" SHA256="${SHA256}" python3 <<'PY'
-          import os, pathlib, re
-
-          path = pathlib.Path("Formula/luvia-host.rb")
-          text = path.read_text()
-          replacements = {
-              "version": os.environ["VERSION"],
-              "url": os.environ["URL"],
-              "sha256": os.environ["SHA256"],
-          }
-
-          def replace_field(text, field, value):
-              pattern = rf'^(\s*{re.escape(field)}\s+")[^"]*("\s*)$'
-              new, n = re.subn(pattern, lambda m: m.group(1) + value + m.group(2), text, count=1, flags=re.M)
-              if n != 1:
-                  raise SystemExit(f"failed to replace {field}: {n} matches")
-              return new
-
-          for field, value in replacements.items():
-              text = replace_field(text, field, value)
-          path.write_text(text)
-          print(f"updated {path} to version={os.environ['VERSION']} sha256={os.environ['SHA256']}")
-          PY
+          sed -e "s/@VERSION@/${VERSION}/g" -e "s/@SHA256@/${SHA256}/g" \
+            ../packaging/homebrew/luvia-host.rb.in > Formula/luvia-host.rb
 
           git add Formula/luvia-host.rb
           if git diff --cached --quiet; then

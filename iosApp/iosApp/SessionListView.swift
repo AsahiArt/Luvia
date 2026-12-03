@@ -150,11 +150,16 @@ struct SessionListView: View {
                                     .frame(width: 10, height: 10)
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(host.name).font(.headline)
-                                    Text(hostStatusLine(host))
+                                    Text(hostListLine(host))
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
                                 }
                                 Spacer()
+                                if host.connection != .live && (!host.pairingRevoked || host.isTailnetAccount) {
+                                    Button("重新连接") { model.connect(host.id) }
+                                        .buttonStyle(.bordered)
+                                        .tint(.blue)
+                                }
                                 if host.id == model.selectedHostID {
                                     Image(systemName: "checkmark")
                                         .foregroundStyle(.blue)
@@ -219,7 +224,9 @@ struct SessionListView: View {
         HStack(spacing: 8) {
             Menu {
                 ForEach(model.hosts) { item in
-                    Button(item.name) { model.select(item) }
+                    Button(item.isTailnetAccount ? "\(item.name) · 个人登录" : item.name) {
+                        model.select(item)
+                    }
                 }
                 Button("配对电脑", action: onPair)
                 if host != nil {
@@ -242,13 +249,13 @@ struct SessionListView: View {
             }
             .tint(.primary)
             Spacer()
-            if let host, host.pairingRevoked {
+            if let host, host.pairingRevoked, !host.isTailnetAccount {
                 Text(host.failureMessage ?? FailureMessagesKt.PROVE_REJECTED_ZH)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
             } else if let host, host.connection != .live {
-                Button("重试") { model.connect(host.id) }
+                Button("重新连接") { model.connect(host.id) }
                     .buttonStyle(.bordered)
                     .tint(.blue)
             }
@@ -843,6 +850,14 @@ func hostStatusLine(_ host: HostViewState) -> String {
         return host.failureMessage ?? FailureMessagesKt.PROVE_REJECTED_ZH
     }
     return connectionLabel(host.connection)
+}
+
+func hostListLine(_ host: HostViewState) -> String {
+    let access = host.isTailnetAccount ? "个人登录" : "设备密钥"
+    let who = [host.user, host.address].filter { !$0.isEmpty }.joined(separator: "@")
+    let status = hostStatusLine(host)
+    if who.isEmpty { return "\(access) · \(status)" }
+    return "\(access) · \(who) · \(status)"
 }
 
 func hostSubtitle(_ host: HostViewState?) -> String {

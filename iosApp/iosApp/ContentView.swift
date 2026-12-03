@@ -67,12 +67,22 @@ struct ContentView: View {
         }
         .sheet(isPresented: $showSettings) { settings }
         .sheet(isPresented: $showNewSession) { newSession }
-        .confirmationDialog("取消配对这台电脑？", isPresented: $confirmUnpair, titleVisibility: .visible) {
+        .confirmationDialog(
+            model.selectedHost?.isTailnetAccount == true ? "忘掉这台电脑的指纹？" : "取消配对这台电脑？",
+            isPresented: $confirmUnpair,
+            titleVisibility: .visible
+        ) {
             Button("取消配对", role: .destructive) {
                 guard let id = model.selectedHostID else { return }
                 _Concurrency.Task { await model.unpair(id) }
             }
             Button("取消", role: .cancel) {}
+        } message: {
+            Text(
+                model.selectedHost?.isTailnetAccount == true
+                    ? "这台手机会忘掉已确认的 SSH 指纹。个人登录没有设备密钥。"
+                    : "这台手机会丢掉这台电脑的设备密钥。"
+            )
         }
     }
 
@@ -181,7 +191,7 @@ struct ContentView: View {
             catalogReady: model.hostsReady,
             pairedHostCount: Int32(model.hosts.count),
             userOpenedPairing: userOpenedPairing,
-            pairingInProgress: false
+            pairingInProgress: stage == "pair"
         )
         if !model.hostsReady && !userOpenedPairing {
             if stage == "pair" { stage = "sessions" }
@@ -538,6 +548,11 @@ private struct SettingsForm: View {
         Form {
             if let host = model.selectedHost {
                 Section(host.pairingRevoked ? (host.failureMessage ?? FailureMessagesKt.PROVE_REJECTED_ZH) : connectionLabel(host.connection)) {
+                    if host.isTailnetAccount {
+                        Text("个人登录没有设备密钥。重新连接使用已保存的指纹。主机密钥变了就是另一台电脑。")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
                     TextField("名称", text: $name)
                     TextField("地址", text: $addresses, axis: .vertical)
                     TextField("SSH 端口", text: $port)
@@ -561,8 +576,8 @@ private struct SettingsForm: View {
                 }
                 Section {
                     Button("刷新") { _Concurrency.Task { await model.refresh(host.id) } }
-                    if !host.pairingRevoked {
-                        Button("连接") { model.connect(host.id) }
+                    if !host.pairingRevoked || host.isTailnetAccount {
+                        Button("重新连接") { model.connect(host.id) }
                     }
                     Button("断开") { model.disconnect(host.id) }
                     Toggle("唤醒这台手机", isOn: Binding(

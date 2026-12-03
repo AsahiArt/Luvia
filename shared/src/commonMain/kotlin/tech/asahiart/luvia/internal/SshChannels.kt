@@ -4,14 +4,23 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import tech.asahiart.luvia.transport.AccountSession
 import tech.asahiart.luvia.transport.BridgeChannel
 import tech.asahiart.luvia.transport.SshConnection
+import tech.asahiart.luvia.transport.accountResumeTimeoutMaxMs
 import tech.asahiart.luvia.transport.maxReadBytes
 
 internal class SshChannelFactory(
     private val connection: SshConnection,
 ) : ByteChannelFactory {
     override suspend fun open(): ByteChannel = SshByteChannel(connection.openAuthenticatedBridge())
+}
+
+internal class AccountChannelFactory(
+    private val session: AccountSession,
+) : ByteChannelFactory {
+    override suspend fun open(): ByteChannel =
+        SshByteChannel(session.resume(accountResumeTimeoutMaxMs()))
 }
 
 internal class SshByteChannel(

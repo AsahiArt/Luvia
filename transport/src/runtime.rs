@@ -71,3 +71,15 @@ where
 {
     drop(runtime().spawn(fut));
 }
+
+/// Caller timeout must be non-zero and at most [max_ms]. The cap is the
+/// bound; a dropped future still aborts the SSH task.
+pub(crate) fn bounded_timeout(
+    timeout_ms: u32,
+    max_ms: u32,
+) -> Result<std::time::Duration, TransportError> {
+    if timeout_ms == 0 || timeout_ms > max_ms {
+        return Err(TransportError::io("timeout out of range"));
+    }
+    Ok(std::time::Duration::from_millis(u64::from(timeout_ms)))
+}

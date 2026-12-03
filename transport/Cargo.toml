@@ -18,8 +18,10 @@ bytes = "1"
 data-encoding = "2.6"
 ed25519-dalek = { version = "2.1", default-features = false, features = ["std"] }
 getrandom = "0.3"
+luvia-wire = { path = "../wire" }
 serde_json = "1"
 russh = { version = "0.63.1", default-features = false, features = ["ring", "rsa"] }
+serde = { version = "1", features = ["derive"] }
 subtle = "2.6"
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net", "macros", "io-util"] }
@@ -27,4 +29,6 @@ uniffi = { version = "0.29.4", features = ["tokio"] }
 zeroize = { version = "1.8", features = ["alloc"] }
 
 [dev-dependencies]
+luvia-host = { path = "../host" }
+tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util", "io-std"] }

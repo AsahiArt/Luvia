@@ -30,6 +30,24 @@ data class PairingUiState(
     val pairedHostId: String? = null,
 )
 
+data class TailnetLoginUiState(
+    val observing: Boolean = false,
+    val confirming: Boolean = false,
+    val address: String = "",
+    val port: Int = 22,
+    val username: String = "",
+    val fingerprint: String? = null,
+    val errorMessage: String? = null,
+    val hostId: String? = null,
+)
+
+data class InviteDeviceUiState(
+    val draft: InviteDraft? = null,
+    val redeeming: Boolean = false,
+    val errorMessage: String? = null,
+    val hostId: String? = null,
+)
+
 class LuviaViewModel(
     store: HostStore,
     vault: DeviceKeyVault,
@@ -56,6 +74,16 @@ class LuviaViewModel(
 
     private val _pairing = MutableStateFlow(PairingUiState())
     val pairing: StateFlow<PairingUiState> = _pairing.asStateFlow()
+    private val _tailnet = MutableStateFlow(TailnetLoginUiState())
+    val tailnetLogin: StateFlow<TailnetLoginUiState> = _tailnet.asStateFlow()
+    private val _invite = MutableStateFlow(InviteDeviceUiState())
+    val inviteDevice: StateFlow<InviteDeviceUiState> = _invite.asStateFlow()
+    private var pendingAccount: ObservedAccountHost? = null
+    private var tailnetJob: Job? = null
+    private var tailnetEpoch = 0
+    private var inviteJob: Job? = null
+    private var inviteEpoch = 0
+    private val tailnetOpener = tailscaleCheckUrlOpener(appContext)
 
     private val _terminals = MutableStateFlow<Map<String, TerminalUiModel>>(emptyMap())
     val terminals: StateFlow<Map<String, TerminalUiModel>> = _terminals.asStateFlow()
@@ -74,6 +102,7 @@ class LuviaViewModel(
     }
 
     init {
+        manager.setAccountCheckUrlOpener(tailnetOpener)
         PushRegistrar.listener = pushListener
         if (PushRegistrar.wantsPush(appContext)) {
             PushRegistrar.cachedEndpoint(appContext)?.let { applyPushEndpoint(it) }
@@ -181,6 +210,126 @@ class LuviaViewModel(
 
     fun clearPairingError() {
         _pairing.update { it.copy(errorMessage = null) }
+    }
+
+    /** Blank [port] means 22. Does not save the fingerprint. */
+    fun observeTailnetAccount(address: String, port: String, username: String) {
+        if (_tailnet.value.observing || _tailnet.value.confirming) return
+        val parsed = port.trim().ifEmpty { "22" }.toIntOrNull()
+        if (parsed == null || parsed !in 1..65535) {
+            _tailnet.update { it.copy(errorMessage = "SSH port must be between 1 and 65535.") }
+            return
+        }
+        val epoch = ++tailnetEpoch
+        tailnetJob?.cancel()
+        tailnetJob = viewModelScope.launch {
+            if (epoch != tailnetEpoch) return@launch
+            _tailnet.update {
+                it.copy(observing = true, errorMessage = null, fingerprint = null, hostId = null)
+            }
+            when (val result = manager.observeTailnetAccount(address, parsed, username)) {
+                is Outcome.Err -> {
+                    if (epoch != tailnetEpoch) return@launch
+                    pendingAccount = null
+                    _tailnet.update {
+                        it.copy(observing = false, errorMessage = result.failure.userMessage())
+                    }
+                }
+                is Outcome.Ok -> {
+                    if (epoch != tailnetEpoch) return@launch
+                    val observed = result.value
+                    pendingAccount = observed
+                    _tailnet.value =
+                        TailnetLoginUiState(
+                            address = observed.address,
+                            port = observed.port,
+                            username = observed.username,
+                            fingerprint = observed.fingerprint,
+                        )
+                }
+            }
+        }
+    }
+
+    /**
+     * [confirmedFingerprint] must be the full SHA256 fingerprint shown from
+     * [tailnetLogin], not [shortFingerprint]. A mismatch saves nothing.
+     */
+    fun confirmTailnetAccount(confirmedFingerprint: String) {
+        val observed = pendingAccount ?: return
+        if (_tailnet.value.confirming) return
+        val epoch = ++tailnetEpoch
+        tailnetJob?.cancel()
+        tailnetJob = viewModelScope.launch {
+            if (epoch != tailnetEpoch) return@launch
+            _tailnet.update { it.copy(confirming = true, errorMessage = null) }
+            val result = manager.confirmTailnetAccount(observed, confirmedFingerprint, tailnetOpener)
+            if (epoch != tailnetEpoch) return@launch
+            when (result) {
+                is Outcome.Ok -> {
+                    pendingAccount = null
+                    suppressAutoConnect.remove(result.value.hostId)
+                    _tailnet.value = TailnetLoginUiState(hostId = result.value.hostId)
+                }
+                is Outcome.Err ->
+                    _tailnet.update {
+                        it.copy(confirming = false, errorMessage = result.failure.userMessage())
+                    }
+            }
+        }
+    }
+
+    fun cancelTailnetLogin() {
+        tailnetEpoch++
+        tailnetJob?.cancel()
+        tailnetJob = null
+        manager.cancelInFlightInstall()
+        pendingAccount = null
+        _tailnet.value = TailnetLoginUiState()
+    }
+
+    fun beginInvite(deviceName: String) {
+        val name = deviceName.trim()
+        if (name.isEmpty()) {
+            _invite.update { it.copy(errorMessage = "Enter a device name.") }
+            return
+        }
+        when (val result = manager.beginInvite(name)) {
+            is Outcome.Ok -> _invite.value = InviteDeviceUiState(draft = result.value)
+            is Outcome.Err -> _invite.update { it.copy(errorMessage = result.failure.userMessage()) }
+        }
+    }
+
+    /** [uri] is the scanned `luvia3:` text. The phone does not send a role. */
+    fun redeemDeviceInvite(uri: String) {
+        val draft = _invite.value.draft ?: return
+        if (_invite.value.redeeming) return
+        val epoch = ++inviteEpoch
+        inviteJob?.cancel()
+        inviteJob = viewModelScope.launch {
+            if (epoch != inviteEpoch) return@launch
+            _invite.update { it.copy(redeeming = true, errorMessage = null) }
+            val result = manager.redeemDeviceInvite(draft, uri)
+            if (epoch != inviteEpoch) return@launch
+            when (result) {
+                is Outcome.Ok -> {
+                    suppressAutoConnect.remove(result.value.hostId)
+                    _invite.value = InviteDeviceUiState(hostId = result.value.hostId)
+                }
+                is Outcome.Err ->
+                    _invite.update {
+                        it.copy(redeeming = false, errorMessage = result.failure.userMessage())
+                    }
+            }
+        }
+    }
+
+    fun cancelInvite() {
+        inviteEpoch++
+        inviteJob?.cancel()
+        inviteJob = null
+        manager.cancelInFlightInstall()
+        _invite.value = InviteDeviceUiState()
     }
 
     fun connect(hostId: String) {
@@ -558,6 +707,7 @@ internal fun HostRuntime.toUi(): HostUiModel {
         hasSnapshot = snapshot != null,
         backend = backend,
         firstBlockedPaneId = agents.firstOrNull { it.status == AgentStatus.Blocked }?.paneId,
+        isTailnetAccount = profile.access == HostAccess.TailnetAccount,
     )
 }
 

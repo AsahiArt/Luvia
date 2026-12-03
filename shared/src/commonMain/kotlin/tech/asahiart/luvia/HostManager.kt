@@ -1,7 +1,10 @@
 package tech.asahiart.luvia
 
 import kotlin.concurrent.atomics.AtomicBoolean
+import kotlin.concurrent.atomics.AtomicInt
+import kotlin.concurrent.atomics.AtomicReference
 import kotlin.concurrent.atomics.ExperimentalAtomicApi
+import kotlin.coroutines.cancellation.CancellationException
 import kotlin.time.Clock
 import kotlin.time.ExperimentalTime
 import kotlinx.coroutines.CoroutineScope
@@ -80,6 +83,7 @@ public class HostManager internal constructor(
     private val job: Job = SupervisorJob(scope.coroutineContext[Job])
     private val mgrScope: CoroutineScope = CoroutineScope(scope.coroutineContext + job)
     private val mutex: Mutex = Mutex()
+    private val installMutex = Mutex()
     private val live: MutableMap<String, LiveHost> = mutableMapOf()
     private val links: MutableMap<String, HostLink> = mutableMapOf()
     private val connectJobs: MutableMap<String, Job> = mutableMapOf()
@@ -91,6 +95,28 @@ public class HostManager internal constructor(
     private val catalogReadyState: MutableStateFlow<Boolean> = MutableStateFlow(false)
     private val pushRegistrationState: MutableStateFlow<PushRegistration?> = MutableStateFlow(null)
     private var pushEnabled: Boolean = false
+
+    @OptIn(ExperimentalAtomicApi::class)
+    private val accountCheckOpener = AtomicReference<CheckUrlOpener?>(null)
+
+    /** Bumped when the person leaves an in-flight confirm or redeem. */
+    @OptIn(ExperimentalAtomicApi::class)
+    private val installGeneration = AtomicInt(0)
+
+    @OptIn(ExperimentalAtomicApi::class)
+    private val accountDialTimeoutMs = AtomicReference(accountConnectTimeoutMaxMs())
+
+    /** Tests replace the real SSH dial. Production calls [connectStoredAccount]. */
+    internal var openAccount: suspend (HostProfile, CheckUrlOpener, Int) -> ProfileConnectResult =
+        ::connectStoredAccount
+
+    /** Tests replace [redeemHostInvite]. */
+    internal var redeemInviteCall: suspend (String, String, String, Int) -> Outcome<RedeemedInvite> =
+        ::redeemHostInvite
+
+    /** Tests replace [observeAccountHost]. */
+    internal var observeAccountCall: suspend (String, Int, Int) -> Outcome<String> =
+        ::observeAccountHost
     private val busEventsFlow: MutableSharedFlow<Pair<String, BusEvent>> =
         MutableSharedFlow(extraBufferCapacity = 32)
 
@@ -178,6 +204,20 @@ public class HostManager internal constructor(
         if (code.deviceKey != draft.deviceKeyFingerprint) {
             return fail(Failure.ProtocolError("pairing code is for a different device key"))
         }
+        val profile =
+            when (val built = deviceProfile(code, addresses, port, user)) {
+                is Outcome.Err -> return fail(built.failure)
+                is Outcome.Ok -> built.value
+            }
+        return connectInstalled(profile, draft.privateKeyOpenssh)
+    }
+
+    private suspend fun deviceProfile(
+        code: PairingCode,
+        addresses: List<String>,
+        port: Int?,
+        user: String?,
+    ): Outcome<HostProfile> {
         val fallbackAddresses = buildList {
             addAll(code.hints)
             val fqdn = code.tailnetFqdn
@@ -188,14 +228,9 @@ public class HostManager internal constructor(
                 is Outcome.Err -> return fail(parsed.failure)
                 is Outcome.Ok -> parsed.value
             }
-        try {
-            vault.save(code.deviceId, draft.privateKeyOpenssh)
-        } catch (error: Exception) {
-            return fail(Failure.ProtocolError("Could not store the device key on this device."))
-        }
         val previous = store.current().hosts.firstOrNull { it.hostId == code.hostId }
         val typedAddresses = addresses.any { it.isNotBlank() }
-        val profile =
+        return ok(
             HostProfile(
                 id = code.deviceId,
                 hostId = code.hostId,
@@ -211,38 +246,109 @@ public class HostManager internal constructor(
                 hostKeys = code.hostKeys.toSet(),
                 hints = if (typedAddresses) reachability.addresses else code.hints,
                 lastGood = null,
-            )
-        store.upsert(profile)
-        mutex.withLock {
-            catalogHosts = store.current().hosts
-            publishLocked(catalogHosts)
-        }
-        connectDevice(profile.hostId, profile.id)
-        when (val reach = awaitCurrentConnect(profile.hostId)) {
-            is Outcome.Ok -> {
-                if (previous != null && previous.id != profile.id) {
-                    vault.delete(previous.id)
-                }
-                return ok(profile)
-            }
-            is Outcome.Err -> {
-                if (previous == null) {
-                    unpair(profile.hostId)
-                } else {
-                    retireConnect(profile.hostId)
-                    if (previous.id != profile.id) {
-                        vault.delete(profile.id)
-                    }
-                    store.upsert(previous)
-                    mutex.withLock {
-                        catalogHosts = store.current().hosts
-                        publishLocked(catalogHosts)
-                    }
-                    connectDevice(previous.hostId, previous.id)
-                }
-                return fail(reach.failure)
+                access = HostAccess.DeviceGrant,
+            ),
+        )
+    }
+
+
+    /**
+     * Upserts [profile] and connects once. On failure the previous row is
+     * restored, or the new row is removed when there was none.
+     * Account await matches the dial budget; device pairing stays at 45s.
+     */
+    @OptIn(ExperimentalAtomicApi::class)
+    private suspend fun connectInstalled(
+        profile: HostProfile,
+        privateKeyOpenssh: String? = null,
+        generation: Int = installGeneration.load(),
+    ): Outcome<HostProfile> = installMutex.withLock {
+        val previous = store.current().hosts.firstOrNull { it.hostId == profile.hostId }
+        if (installGeneration.load() != generation) return@withLock fail(Failure.Closed())
+        if (privateKeyOpenssh != null) {
+            try {
+                vault.save(profile.id, privateKeyOpenssh)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                return@withLock fail(Failure.ProtocolError("Could not store the device key on this device."))
             }
         }
+        try {
+            store.upsert(profile)
+            mutex.withLock {
+                catalogHosts = store.current().hosts
+                publishLocked(catalogHosts)
+            }
+            connectDevice(profile.hostId, profile.id)
+            when (val reach = awaitCurrentConnect(profile.hostId, awaitBudgetMs(profile))) {
+                is Outcome.Ok -> {
+                    if (installGeneration.load() != generation) {
+                        withContext(NonCancellable) {
+                            restoreInstalled(profile, previous)
+                        }
+                        return@withLock fail(Failure.Closed())
+                    }
+                    if (privateKeyOpenssh != null && previous != null && previous.id != profile.id) {
+                        vault.delete(previous.id)
+                    }
+                    val stored =
+                        store.current().hosts.firstOrNull { it.hostId == profile.hostId } ?: profile
+                    ok(stored)
+                }
+                is Outcome.Err -> {
+                    restoreInstalled(profile, previous)
+                    fail(reach.failure)
+                }
+            }
+        } catch (error: CancellationException) {
+            withContext(NonCancellable) {
+                restoreInstalled(profile, previous)
+            }
+            throw error
+        }
+    }
+
+    private suspend fun restoreInstalled(profile: HostProfile, previous: HostProfile?) {
+        if (previous == null) {
+            unpair(profile.hostId)
+        } else {
+            retireConnect(profile.hostId)
+            if (previous.id != profile.id) {
+                vault.delete(profile.id)
+            }
+            store.upsert(previous)
+            mutex.withLock {
+                catalogHosts = store.current().hosts
+                publishLocked(catalogHosts)
+            }
+            connectDevice(previous.hostId, previous.id)
+        }
+    }
+
+    @OptIn(ExperimentalAtomicApi::class)
+    private fun awaitBudgetMs(profile: HostProfile): Long =
+        if (profile.access == HostAccess.TailnetAccount) {
+            accountDialTimeoutMs.load().toLong() + 2_000L
+        } else {
+            45_000L
+        }
+
+    @OptIn(ExperimentalAtomicApi::class)
+    private suspend fun openTailnetAccount(profile: HostProfile): ProfileConnectResult {
+        if (profile.accountPin() == null) {
+            return ProfileConnectResult(fail(Failure.HostKeyPinRequired()))
+        }
+        val opener =
+            accountCheckOpener.load()
+                ?: return ProfileConnectResult(
+                    fail(
+                        Failure.ProtocolError(
+                            "Set the Tailscale check URL opener before connecting this account.",
+                        ),
+                    ),
+                )
+        return openAccount(profile, opener, accountDialTimeoutMs.load())
     }
 
     public suspend fun updateConnection(
@@ -263,12 +369,22 @@ public class HostManager internal constructor(
         val resolvedName = name.trim().ifEmpty { current.name }
         val last =
             current.lastGood?.takeIf { it in reachability.addresses }
+        val confirmedName =
+            if (current.access == HostAccess.TailnetAccount) {
+                reachability.addresses
+                    .firstOrNull { it.isNotBlank() }
+                    ?.trim()
+                    ?.takeIf { !isLiteralIp(it) }
+            } else {
+                current.tailnetFqdn
+            }
         val updated =
             current.copy(
                 name = resolvedName,
                 user = reachability.user,
                 port = reachability.port,
                 hints = reachability.addresses,
+                tailnetFqdn = confirmedName,
                 lastGood = last,
                 lastUpdatedEpochMs = nowEpochMs(),
             )
@@ -292,6 +408,153 @@ public class HostManager internal constructor(
         return ok(updated)
     }
 
+    /**
+     * Read the SSH host key and disconnect before user-auth.
+     * Does not write the catalog. Show [ObservedAccountHost.fingerprint]
+     * and pass that exact string to [confirmTailnetAccount].
+     */
+    public suspend fun observeTailnetAccount(
+        address: String,
+        port: Int,
+        username: String,
+        timeoutMs: Int = accountObserveTimeoutMaxMs(),
+    ): Outcome<ObservedAccountHost> {
+        val timeout =
+            when (val bounded = boundedProductTimeout(timeoutMs, accountObserveTimeoutMaxMs())) {
+                is Outcome.Err -> return fail(bounded.failure)
+                is Outcome.Ok -> bounded.value
+            }
+        val endpoint = address.trim()
+        val trimmedAddress = endpoint.substringAfter('@').trim()
+        val trimmedUser = if ('@' in endpoint) endpoint.substringBefore('@').trim() else username.trim()
+        if (port !in 1..65535 || trimmedAddress.isEmpty() || '@' in trimmedAddress || trimmedUser.isEmpty()) {
+            return fail(Failure.Transport("incomplete account endpoint"))
+        }
+        val fingerprint =
+            when (val observed = observeAccountCall(trimmedAddress, port, timeout)) {
+                is Outcome.Err -> return fail(observed.failure)
+                is Outcome.Ok -> observed.value.trim()
+            }
+        if (!isOpensshSha256Fingerprint(fingerprint)) {
+            return fail(Failure.HostKeyPinRequired())
+        }
+        return ok(ObservedAccountHost(trimmedAddress, port, trimmedUser, fingerprint))
+    }
+
+    /**
+     * Persist [confirmedFingerprint] and open SSH `none` only when it is the
+     * fingerprint [observeTailnetAccount] just returned. A mismatch, a blank
+     * pin, or a failed dial writes nothing new. Reconnect later uses the
+     * stored pin and does not observe again.
+     */
+    @OptIn(ExperimentalAtomicApi::class)
+    public suspend fun confirmTailnetAccount(
+        observed: ObservedAccountHost,
+        confirmedFingerprint: String,
+        openCheckUrl: CheckUrlOpener,
+        timeoutMs: Int = accountConnectTimeoutMaxMs(),
+    ): Outcome<HostProfile> {
+        val timeout =
+            when (val bounded = boundedProductTimeout(timeoutMs, accountConnectTimeoutMaxMs())) {
+                is Outcome.Err -> return fail(bounded.failure)
+                is Outcome.Ok -> bounded.value
+            }
+        val address = observed.address.trim()
+        val username = observed.username.trim()
+        val shown = observed.fingerprint.trim()
+        val confirmed = confirmedFingerprint.trim()
+        if (observed.port !in 1..65535 || address.isEmpty() || username.isEmpty()) {
+            return fail(Failure.Transport("incomplete account endpoint"))
+        }
+        if (shown.isEmpty() || confirmed.isEmpty() || !isOpensshSha256Fingerprint(shown)) {
+            return fail(Failure.HostKeyPinRequired())
+        }
+        if (confirmed != shown) {
+            return fail(Failure.ProtocolError("The SSH fingerprint was not confirmed. Nothing was saved."))
+        }
+        val generation = installGeneration.load()
+        accountCheckOpener.store(openCheckUrl)
+        accountDialTimeoutMs.store(timeout)
+        val previous =
+            store.current().hosts.firstOrNull { it.hostId == tailnetAccountHostId(shown, username) }
+        val profile = tailnetAccountProfile(observed, nowEpochMs(), previous)
+        return connectInstalled(profile, generation = generation)
+    }
+
+    /**
+     * Drop an accept or redeem that has not returned yet.
+     * A row already committed is left alone. The in-flight install restores
+     * the previous row, or removes the new one, before it returns.
+     */
+    @OptIn(ExperimentalAtomicApi::class)
+    public fun cancelInFlightInstall() {
+        installGeneration.fetchAndAdd(1)
+    }
+
+    /**
+     * Remember how to open a Tailscale check URL. [open] must return immediately.
+     * Account reconnect dials only after this is set; a missing opener does not dial.
+     */
+    @OptIn(ExperimentalAtomicApi::class)
+    public fun setAccountCheckUrlOpener(opener: CheckUrlOpener) {
+        accountCheckOpener.store(opener)
+    }
+
+    /** New device key for a `luvia3:` invite. The phone does not choose a role. */
+    public fun beginInvite(deviceName: String): Outcome<InviteDraft> {
+        val name = deviceName.trim()
+        if (name.isEmpty()) {
+            return fail(Failure.ProtocolError("Enter a device name."))
+        }
+        return when (val generated = DeviceKeys.generate()) {
+            is Outcome.Err -> fail(generated.failure)
+            is Outcome.Ok ->
+                ok(
+                    InviteDraft(
+                        deviceName = name,
+                        authorizedKeysLine = generated.value.identity.authorizedKeys,
+                        deviceKeyFingerprint = generated.value.identity.fingerprint,
+                        privateKeyOpenssh = generated.value.privateKeyOpenssh,
+                    ),
+                )
+        }
+    }
+
+    /**
+     * Redeem a `luvia3:` invite. Role and host pins come only from the
+     * returned `luvia2:` profile. Decline, expiry, and a mismatched device
+     * key write nothing.
+     */
+    @OptIn(ExperimentalAtomicApi::class)
+    public suspend fun redeemDeviceInvite(
+        draft: InviteDraft,
+        uri: String,
+        timeoutMs: Int = inviteRedeemTimeoutMaxMs(),
+    ): Outcome<HostProfile> {
+        val timeout =
+            when (val bounded = boundedProductTimeout(timeoutMs, inviteRedeemTimeoutMaxMs())) {
+                is Outcome.Err -> return fail(bounded.failure)
+                is Outcome.Ok -> bounded.value
+            }
+        val generation = installGeneration.load()
+        val grant =
+            when (val redeemed = redeemInviteCall(uri.trim(), draft.deviceName, draft.authorizedKeysLine, timeout)) {
+                is Outcome.Err -> return fail(redeemed.failure)
+                is Outcome.Ok -> redeemed.value
+            }
+        if (grant.code.hostKeys.isEmpty()) {
+            return fail(Failure.ProtocolError("pairing code has no host key fingerprints"))
+        }
+        if (grant.code.deviceKey != draft.deviceKeyFingerprint) {
+            return fail(Failure.ProtocolError("pairing code is for a different device key"))
+        }
+        val profile =
+            when (val built = deviceProfile(grant.code, emptyList(), null, null)) {
+                is Outcome.Err -> return fail(built.failure)
+                is Outcome.Ok -> built.value
+            }
+        return connectInstalled(profile, draft.privateKeyOpenssh, generation)
+    }
 
     public suspend fun unpair(hostId: String) {
         val deviceId = store.current().hosts.firstOrNull { it.hostId == hostId }?.id ?: hostId
@@ -300,7 +563,9 @@ public class HostManager internal constructor(
         store.remove(hostId)
     }
 
+    @OptIn(ExperimentalAtomicApi::class)
     public fun connect(hostId: String) {
+        accountDialTimeoutMs.store(accountConnectTimeoutMaxMs())
         val profile = catalogHosts.firstOrNull { it.hostId == hostId }
         connectDevice(hostId, profile?.id ?: hostId)
     }
@@ -310,6 +575,11 @@ public class HostManager internal constructor(
      * [deviceId] selects the vault credential; it is not the map key.
      */
     private fun connectDevice(hostKey: String, deviceId: String) {
+        val profile = catalogHosts.firstOrNull { it.hostId == hostKey }
+        if (profile?.access == HostAccess.TailnetAccount) {
+            startConnectLoop(hostKey)
+            return
+        }
         val missingKey =
             Failure.ProtocolError(
                 "Device key for this host is gone. Re-pair the host to restore access.",
@@ -333,6 +603,10 @@ public class HostManager internal constructor(
             }
             return
         }
+        startConnectLoop(hostKey)
+    }
+
+    private fun startConnectLoop(hostKey: String) {
         val generation = beginConnectWatch(hostKey)
         mgrScope.launch {
             mutex.withLock {
@@ -539,14 +813,19 @@ public class HostManager internal constructor(
         val profile =
             store.current().hosts.firstOrNull { it.hostId == hostId }
                 ?: return fail(Failure.NotFound("host not found"))
-        val credential =
-            vault.credential(profile.id)
-                ?: return fail(
-                    Failure.ProtocolError(
-                        "Device key for this host is gone. Re-pair the host to restore access.",
-                    ),
-                )
-        val attempted = openProfile(profile, credential)
+        val attempted =
+            if (profile.access == HostAccess.TailnetAccount) {
+                openTailnetAccount(profile)
+            } else {
+                val credential =
+                    vault.credential(profile.id)
+                        ?: return fail(
+                            Failure.ProtocolError(
+                                "Device key for this host is gone. Re-pair the host to restore access.",
+                            ),
+                        )
+                openProfile(profile, credential)
+            }
         val connected =
             when (val result = attempted.outcome) {
                 is Outcome.Err -> return fail(result.failure)
@@ -622,6 +901,7 @@ public class HostManager internal constructor(
 
             syncPushAfterConnect(opened)
 
+            applyAnnouncedAccountRole(hostId, opened.announcedRole())
             store.updateStatus(hostId, HostStatus.Reachable, nowEpochMs())
             setLink(hostId, HostLink.Online(connected.address, openedName))
             return ok(opened)
@@ -631,6 +911,23 @@ public class HostManager internal constructor(
                     connected.host.close()
                 }
             }
+        }
+    }
+
+    /**
+     * Personal login starts as Observer. The bridge ready frame is the Unix
+     * account role (`account-role`, or the host default). A missing role does
+     * not become Controller. Device grants keep the role from their profile.
+     */
+    private suspend fun applyAnnouncedAccountRole(hostId: String, role: HostRole?) {
+        if (role == null) return
+        val current = store.current().hosts.firstOrNull { it.hostId == hostId } ?: return
+        if (current.access != HostAccess.TailnetAccount || current.role == role) return
+        val updated = current.copy(role = role, lastUpdatedEpochMs = nowEpochMs())
+        store.upsert(updated)
+        mutex.withLock {
+            catalogHosts = catalogHosts.map { if (it.hostId == hostId) updated else it }
+            publishLocked(catalogHosts)
         }
     }
 
@@ -1102,9 +1399,15 @@ private fun isRetryable(failure: Failure): Boolean {
         is Failure.Forbidden -> false
         is Failure.NotFound -> false
         is Failure.HostKeyMismatch -> false
+        is Failure.HostKeyPinRequired -> false
         is Failure.ProveRejected -> false
         is Failure.AuthRejected -> false
-        is Failure.ProtocolError -> !failure.reason.contains("Re-pair")
+        is Failure.AccountRejected -> false
+        is Failure.InvalidInvite -> false
+        is Failure.InviteFailed -> false
+        is Failure.ProtocolError ->
+            !failure.reason.contains("Re-pair") &&
+                !failure.reason.contains("check URL opener")
         is Failure.Transport -> !failure.reason.contains("host key mismatch")
         else -> true
     }

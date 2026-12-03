@@ -134,3 +134,6 @@ fi
 
 printf 'install-host: installed %s\n' "$dest" >&2
 "$dest" --version
+if ! command -v qrencode >/dev/null 2>&1; then
+    printf '%s\n' 'install-host: terminal QR codes require qrencode. Install it with brew install qrencode or your system package manager.' >&2
+fi

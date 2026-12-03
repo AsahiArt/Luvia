@@ -97,10 +97,11 @@ pub fn validate_session_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn discover_response(sessions: Vec<Value>) -> Value {
+pub fn discover_response(sessions: Vec<Value>, role: crate::role::Role) -> Value {
     serde_json::json!({
         "version": PRELUDE_VERSION,
         "sessions": sessions,
+        "role": role.as_str(),
     })
 }
 
@@ -119,19 +120,21 @@ pub fn session_metadata(
     object
 }
 
-pub fn ready_frame(session: &str) -> Value {
+pub fn ready_frame(session: &str, role: crate::role::Role) -> Value {
     serde_json::json!({
         "version": PRELUDE_VERSION,
         "status": "ready",
         "session": session,
+        "role": role.as_str(),
     })
 }
 
-pub fn ready_frame_with_backend(session: &str, backend: &str) -> Value {
+pub fn ready_frame_with_backend(session: &str, backend: &str, role: crate::role::Role) -> Value {
     serde_json::json!({
         "version": PRELUDE_VERSION,
         "status": "ready",
         "session": session,
+        "role": role.as_str(),
         "server": {
             "backend": backend,
         },

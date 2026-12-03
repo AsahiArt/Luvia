@@ -89,7 +89,8 @@ fun ChatFirstApp(
     val runtimes by viewModel.hosts.collectAsStateWithLifecycle()
     val catalogReady by viewModel.catalogReady.collectAsStateWithLifecycle()
     val hostStates by viewModel.hostStates.collectAsStateWithLifecycle()
-    val pairing by viewModel.pairing.collectAsStateWithLifecycle()
+    val tailnet by viewModel.tailnetLogin.collectAsStateWithLifecycle()
+    val invite by viewModel.inviteDevice.collectAsStateWithLifecycle()
     val terminals by viewModel.terminals.collectAsStateWithLifecycle()
     val terminalPreviews by viewModel.terminalPreviews.collectAsStateWithLifecycle()
     val hosts = runtimes.toSortedUi(hostStates.mapValues { it.value.attentionCount() })
@@ -131,7 +132,8 @@ fun ChatFirstApp(
         hostId = resolveStartupHost(profiles, hostId)?.hostId
         startupApplied = true
     }
-    val pairingInProgress = pairing.draft != null
+    val pairingInProgress = invite.draft != null || invite.redeeming || invite.hostId != null ||
+        tailnet.observing || tailnet.confirming || tailnet.fingerprint != null || tailnet.hostId != null
     LaunchedEffect(catalogReady, hosts.size, userOpenedPairing, pairingInProgress) {
         if (!catalogReady && !userOpenedPairing && !pairingInProgress) {
             if (stage == "pair") stage = "sessions"
@@ -320,6 +322,8 @@ fun ChatFirstApp(
             }
             stage == "chat" -> stage = "sessions"
             stage == "pair" -> if (hosts.isNotEmpty()) {
+                viewModel.cancelTailnetLogin()
+                viewModel.cancelInvite()
                 userOpenedPairing = false
                 stage = "sessions"
             }
@@ -327,23 +331,23 @@ fun ChatFirstApp(
     }
 
     val underlying = if (stage == "terminal") terminalReturn else stage
-    val holdForCatalog = !catalogReady && hosts.isEmpty() && !userOpenedPairing && pairing.draft == null
+    val holdForCatalog = !catalogReady && hosts.isEmpty() && !userOpenedPairing && !pairingInProgress
     androidx.compose.foundation.layout.Box(Modifier.fillMaxSize()) {
         if (stage != "terminal") when {
             holdForCatalog && underlying == "sessions" -> androidx.compose.foundation.layout.Box(Modifier.fillMaxSize())
             underlying == "pair" -> PairingScreen(
-                pairing = pairing,
-                onBegin = viewModel::beginPairing,
-                onComplete = { raw, shortHost ->
-                    viewModel.completePairing(raw, shortHost, onSuccess = {
-                        userOpenedPairing = false
-                        stage = "sessions"
-                    })
-                },
-                onCancel = viewModel::cancelPairing,
-                onClearError = viewModel::clearPairingError,
+                tailnet = tailnet,
+                invite = invite,
+                onObserveTailnet = viewModel::observeTailnetAccount,
+                onConfirmTailnet = viewModel::confirmTailnetAccount,
+                onCancelTailnet = viewModel::cancelTailnetLogin,
+                onBeginInvite = viewModel::beginInvite,
+                onRedeemInvite = viewModel::redeemDeviceInvite,
+                onCancelInvite = viewModel::cancelInvite,
                 onBack = if (hosts.isNotEmpty()) {
                     {
+                        viewModel.cancelTailnetLogin()
+                        viewModel.cancelInvite()
                         userOpenedPairing = false
                         stage = "sessions"
                     }
@@ -390,7 +394,8 @@ fun ChatFirstApp(
                         pairingRevoked = selected?.pairingRevoked == true,
                         onRetry = { selected?.id?.let(viewModel::connect) },
                         onPairAgain = {
-                            viewModel.cancelPairing()
+                            viewModel.cancelTailnetLogin()
+                            viewModel.cancelInvite()
                             userOpenedPairing = true
                             stage = "pair"
                         },
@@ -408,10 +413,12 @@ fun ChatFirstApp(
                     hostId = it
                 },
                 onPair = {
-                    viewModel.cancelPairing()
+                    viewModel.cancelTailnetLogin()
+                    viewModel.cancelInvite()
                     userOpenedPairing = true
                     stage = "pair"
                 },
+                onReconnect = viewModel::connect,
                 onOpenSettings = { showSettings = true },
                 onOpenThread = ::openThread,
                 onAnswer = viewModel::answer,
@@ -494,13 +501,14 @@ fun ChatFirstApp(
         }
     }
 
-    LaunchedEffect(pairing.pairedHostId) {
-        val id = pairing.pairedHostId ?: return@LaunchedEffect
+    LaunchedEffect(tailnet.hostId, invite.hostId) {
+        val id = tailnet.hostId ?: invite.hostId ?: return@LaunchedEffect
         startupApplied = true
         hostId = id
         userOpenedPairing = false
         stage = "sessions"
-        viewModel.clearPairingDraft()
+        viewModel.cancelTailnetLogin()
+        viewModel.cancelInvite()
     }
 
     if (showNewSession && selected != null) {
@@ -571,7 +579,13 @@ fun ChatFirstApp(
         AlertDialog(
             onDismissRequest = { confirmUnpair = false },
             title = { Text(stringResource(R.string.unpair_title, selected.name)) },
-            text = { Text(stringResource(R.string.unpair_body)) },
+            text = {
+                Text(
+                    stringResource(
+                        if (selected.isTailnetAccount) R.string.unpair_account_body else R.string.unpair_body,
+                    ),
+                )
+            },
             confirmButton = {
                 TextButton(onClick = {
                     viewModel.unpair(selected.id)
@@ -609,6 +623,13 @@ private fun HostSettingsSheet(
         Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp)) {
             Text(host.name, style = MaterialTheme.typography.headlineSmall)
             Text(host.connectionCopy(), color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (host.isTailnetAccount) {
+                Text(
+                    stringResource(R.string.account_reconnect_note),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 4.dp),
+                )
+            }
             if (!host.pairingRevoked) {
                 host.errorMessage?.let { Text(localizeUiMessage(it), color = MaterialTheme.colorScheme.error) }
             }
@@ -626,8 +647,10 @@ private fun HostSettingsSheet(
                 shape = RoundedCornerShape(20.dp),
             ) { Text(stringResource(R.string.save_connection)) }
             TextButton(onClick = onRefresh, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.refresh)) }
-            if (!host.pairingRevoked) {
-                TextButton(onClick = onConnect, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.connect)) }
+            if (!host.pairingRevoked || host.isTailnetAccount) {
+                TextButton(onClick = onConnect, modifier = Modifier.fillMaxWidth()) {
+                    Text(stringResource(R.string.reconnect))
+                }
             }
             TextButton(onClick = onDisconnect, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.disconnect)) }
             if (hasPushDistributor) {

@@ -19,7 +19,13 @@ Windows is not a `luvia-host` target.
 
 ## Install `luvia-host`
 
-On the machine that already runs Luvus:
+On macOS, the Homebrew formula installs `qrencode` with the host:
+
+```sh
+brew install AsahiArt/tap/luvia-host
+```
+
+For a standalone installation, install `qrencode` with your system package manager (`brew install qrencode` or `apt install qrencode` on Debian/Ubuntu), then run:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/AsahiArt/Luvia/main/scripts/install-host.sh | sh
@@ -42,21 +48,55 @@ cargo build --release -p luvia-host
 
 ## Pairing
 
-1. Open Luvia on the phone and start pairing. The app generates a device SSH key and shows a single command, for example:
+The phone has two ways to reach a computer. Neither screen sends a role, a host-key pin, or a device private key. Errors from the shared layer are shown as returned.
 
-   ```
-   luvia-host pair --name Android --role controller --key 'ssh-ed25519 AAAA…'
-   ```
+### Personal login (Tailscale SSH)
 
-2. Run that command on the host. `luvia-host` writes a grant, installs a `restrict,command="<abs>/luvia-host bridge" <pubkey> luvia:<device_id>` line in `authorized_keys` (no `--device`), and prints a `luvia2:…` pairing code plus a QR. Device identity is a signature proof inside the bridge, not an argument on that line.
+This is one Unix user on a computer you already trust with Tailscale SSH. The phone dials SSH `none` and runs `luvia-host account`. There is no device key. Reconnect uses the fingerprint you accepted.
 
-3. Scan the QR (or paste the code) on the phone. The `luvia2:` payload pins every SSH host-key fingerprint (`hk`), carries LAN and tailnet IP hints (`hints`) plus an optional tailnet name (`fqdn`), and includes `device_key` so the phone can confirm the code belongs to the key it just generated. `luvia1:` codes are rejected.
+On the computer:
 
-The command the phone copies includes `--short`. That also prints a six-digit code and listens on the LAN (default port 8741, 90 seconds, five failures, then the ticket is gone) for `POST /pair/redeem` with the phone's device-key fingerprint. The response body's `luvia2` field is the same pairing code, and the phone continues through the existing pairing path. Paste or scan still works if the short code expires. `pair` without `--short` only prints the `luvia2:` code.
+1. Install `luvia-host` so Tailscale SSH can execute `luvia-host account` (the client sends that command, not an absolute path). `/usr/local/bin` is the usual place.
+2. Turn on Tailscale SSH for that node. Check mode is what shows a browser URL. Tailscale SSH puts that text in an SSH auth banner while the server fetches `HoldAndDelegate` itself (`ssh/tailssh/tailssh.go`, `clientAuth`). A banner cannot be sent after auth, and the check URL is not written to the session stderr. The phone forwards only `https://login.tailscale.com/a/…` and `/admin/…` from that banner (or from a keyboard-interactive prompt if a server offers one). It returns immediately and does not open any other URL.
+3. Optional: `luvia-host account-role "$USER" --role observer` narrows that Unix user. With no row, the host default is controller. The phone stores observer until discover and the ready frame report that role. It does not assume controller.
 
-**Tailscale.** If the `tailscale` CLI is installed and the node is running, `luvia-host pair` puts the node's tailnet IPs (`100.x`, `fd7a:115c:a1e0::`) in `hints` with the LAN addresses. MagicDNS is not inferred; pass `--tailnet-name` for the FQDN. The phone still pins the SSH host key; Tailscale only changes routing. Set `LUVIA_NO_TAILSCALE=1` to skip detection, or pass `--address` to override the hint list entirely. The host row shows a Tailnet badge when the active address is a tailnet address.
+On the phone, open pairing and choose **个人登录**:
 
-Roles: `observer` (read) or `controller` (read plus workspace / agent / terminal / orchestration). Revoke with `luvia-host revoke <id>`.
+1. Enter `user@host`, such as `misaka@mac-mini` or `misaka@100.64.0.8`. The SSH port defaults to 22.
+2. The app reads the SSH host key and disconnects before user-auth. It shows the full `SHA256:` fingerprint and does not save it. That key is the one Tailscale SSH presented. Tailscale uses a readable system OpenSSH host key when it can, and otherwise its own `ssh_host_ed25519_key` under the Tailscale state directory (`ssh/tailssh/hostkeys.go`). Do not compare it with `/etc/ssh` unless you know tailscaled reused that key. `ssh-keygen -lf` on the Tailscale state key is the check.
+3. Accept that exact string only if it is this computer. A different string saves nothing. Rejecting, or leaving the screen, drops the observation and writes nothing.
+4. After you accept, Tailscale may open its check page from the auth banner. Approve it in the browser. The computer is then saved and connecting, and the app opens that host. Leaving while this is in flight does not keep the row.
+5. Later, **重新连接** dials the last good address, then the confirmed name, then the first hint. Editing the address in settings replaces that name, including when it is a hostname. Account rows are labeled 个人登录. A missing check-URL opener does not dial. A changed host key is a different computer: log in again and accept the new fingerprint. The old row stays until you unpair it.
+
+### Invite (host-created QR)
+
+On the computer, in a terminal, with no device key:
+
+```sh
+luvia-host pair
+```
+
+The default role is `observer`. Run `luvia-host pair --role controller` to grant control. The terminal shows the role you will confirm; the phone cannot choose it. The command uses `qrencode` on `PATH` to draw the compact `luvia3:` QR. Use `--no-qr` to print the invitation for pasting. The payload is an address, a port, and a one-use secret. It does not contain host-key pins. The usual address is MagicDNS, then a `100.x` hint, then the first hint. Pass `--tailnet-name` when MagicDNS must be explicit, or `--address` to override hints. Set `LUVIA_NO_TAILSCALE=1` to skip Tailscale detection.
+
+On the phone, choose **扫描邀请**:
+
+1. Device name, then prepare a key. The screen shows only `deviceKeyFingerprint`. The private key stays in that draft and is not displayed.
+2. Scan the QR or paste the raw `luvia3:` text.
+3. On the computer, the terminal shows the phone's name, the full fingerprint, and the role from `--role`. Compare the fingerprint with the phone if you want, then type `yes` once. Anything else declines. Decline, timeout, expiry, and a disconnect before that confirmation write no grant. The grant is still this device key at that role. The phone keeps the draft so you can scan again. Leaving the screen cancels a pending request. After the host confirms a grant, it stays on the host until revoked.
+4. A grant comes back as a `luvia2:` profile with the host pins and the role you confirmed. The app opens that host. Device rows still prove the device key. Revoke with `luvia-host revoke <id>`.
+
+`luvia-host pair --name … --role … --key 'ssh-ed25519 …'` still installs a key you already have. The phone UI does not use that path.
+
+The one-use secret is a Noise `NNpsk0` pre-shared key (`25519`, `ChaChaPoly`, `SHA256`) with a fresh ephemeral key on each attempt. The device key and the `luvia2:` profile travel only inside those transport records. There is no plaintext HTTP submission and no downgrade. If the phone loses the confirmation reply, the same device key can recover that grant; a different key cannot, and recovery does not create a second grant.
+
+### Check without installing on a phone
+
+```sh
+./gradlew :shared:jvmTest :androidApp:testDebugUnitTest :androidApp:compileDebugKotlin
+make ios-build          # unsigned Simulator app; does not install
+```
+
+`make android` and `make ios` install on physical phones. Do not use those to verify this change.
 
 ## Herdr
 
@@ -186,7 +226,8 @@ APNs provisioning requires a paid Apple Developer team. Personal teams reject th
 **Pinned**
 
 - SSH host public keys (`SHA256:` + unpadded standard base64 of the SHA-256 of the key blob, OpenSSH form).
-- The device public key fingerprint in `device_key`, so a scanned code cannot be swapped onto a different phone key.
+- Personal login stores that fingerprint only after the phone shows it and the user accepts the same string. Reconnect does not observe again.
+- The device public key fingerprint in a granted `luvia2:` profile, so an invite cannot be swapped onto a different phone key.
 
 **Where private keys live**
 

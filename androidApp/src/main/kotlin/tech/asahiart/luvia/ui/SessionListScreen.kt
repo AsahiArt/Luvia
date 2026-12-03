@@ -115,6 +115,7 @@ fun SessionListScreen(
     onNewSession: () -> Unit,
     onOpenTerminal: () -> Unit,
     onRetry: () -> Unit = {},
+    onReconnect: (String) -> Unit = {},
     roster: SessionRoster = sessionRoster(threads),
     trails: Map<String, TrailThumb> = emptyMap(),
     latencyMs: Long? = null,
@@ -165,8 +166,12 @@ fun SessionListScreen(
                 },
                 actions = {
                     if (tab == HomeTab.Sessions) {
-                        if (selected != null && selected.connection != ConnectionBadge.Live && !selected.pairingRevoked) {
-                            TextButton(onClick = onRetry) { Text(stringResource(R.string.retry)) }
+                        if (
+                            selected != null &&
+                            selected.connection != ConnectionBadge.Live &&
+                            (!selected.pairingRevoked || selected.isTailnetAccount)
+                        ) {
+                            TextButton(onClick = onRetry) { Text(stringResource(R.string.reconnect)) }
                         }
                         IconButton(onClick = { searching = !searching }) {
                             Icon(Icons.Filled.Search, contentDescription = stringResource(R.string.search))
@@ -237,6 +242,7 @@ fun SessionListScreen(
                     tabName = HomeTab.Sessions.name
                 },
                 onPair = onPair,
+                onReconnect = onReconnect,
                 onOpenTerminal = onOpenTerminal,
                 terminalModifier = terminalModifier,
             )
@@ -278,7 +284,15 @@ private fun HostChip(
         DropdownMenu(expanded = menu, onDismissRequest = { onMenu(false) }) {
             hosts.forEach { host ->
                 DropdownMenuItem(
-                    text = { Text(host.name) },
+                    text = {
+                        Text(
+                            if (host.isTailnetAccount) {
+                                "${host.name} · ${stringResource(R.string.access_account)}"
+                            } else {
+                                host.name
+                            },
+                        )
+                    },
                     onClick = {
                         onMenu(false)
                         onSelectHost(host.id)
@@ -456,6 +470,7 @@ private fun MachinesBody(
     selected: HostUiModel?,
     onSelectHost: (String) -> Unit,
     onPair: () -> Unit,
+    onReconnect: (String) -> Unit,
     onOpenTerminal: () -> Unit,
     terminalModifier: Modifier,
 ) {
@@ -480,19 +495,23 @@ private fun MachinesBody(
             Row(
                 Modifier
                     .fillMaxWidth()
-                    .clickable { onSelectHost(host.id) }
                     .padding(horizontal = 16.dp, vertical = 14.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 ConnectionDot(host.connection)
                 Spacer(Modifier.width(12.dp))
-                Column(Modifier.weight(1f)) {
+                Column(Modifier.weight(1f).clickable { onSelectHost(host.id) }) {
                     Text(host.name, style = MaterialTheme.typography.titleMedium)
                     Text(
-                        host.connectionCopy(),
+                        hostListLine(host),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                }
+                if (host.connection != ConnectionBadge.Live && (!host.pairingRevoked || host.isTailnetAccount)) {
+                    TextButton(onClick = { onReconnect(host.id) }) {
+                        Text(stringResource(R.string.reconnect))
+                    }
                 }
                 if (host.id == selected?.id) {
                     Icon(Icons.Filled.Check, contentDescription = null, tint = MaterialTheme.colorScheme.primary)

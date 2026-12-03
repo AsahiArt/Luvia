@@ -26,6 +26,10 @@ jobs:
         with:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y qrencode
+      - if: runner.os == 'macOS'
+        run: brew install qrencode
       - name: Check and test workspace
         run: make check test-rust
       - name: Cross-check iOS transport

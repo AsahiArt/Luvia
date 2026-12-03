@@ -20,6 +20,13 @@ public fun Failure.userMessage(): String {
             is Failure.HandshakeFailed -> HANDSHAKE_FAILED_EN
             is Failure.ProveRejected -> PROVE_REJECTED_EN
             is Failure.AuthRejected -> PROVE_REJECTED_EN
+            is Failure.InvalidInvite ->
+                "This invitation is not valid. Scan the luvia3: code again."
+            is Failure.InviteFailed -> inviteFailedMessage(code)
+            is Failure.HostKeyPinRequired ->
+                "Confirm this computer's SSH fingerprint, then connect again."
+            is Failure.AccountRejected ->
+                "The computer rejected the personal login."
             is Failure.Bridge -> reason
             is Failure.Remote -> message
             is Failure.Frame -> reason
@@ -86,7 +93,7 @@ public fun Failure.refusedOutcomeZh(): String =
 
 public fun Failure.connectMessage(): String {
     if (this is Failure.HostKeyMismatch) {
-        return "Host key changed. Re-pair this Host."
+        return "Host key changed. Sign in again and accept the new fingerprint. The saved row stays until you unpair it."
     }
     if (this.isClosedBeforeBanner()) {
         return "The host refused the connection."
@@ -106,8 +113,8 @@ public fun Failure.connectMessage(): String {
         }
     val lower = raw.lowercase()
     return when {
-        lower.contains("host key mismatch") || lower.contains("re-pair") ->
-            "Host key changed. Re-pair this Host."
+        lower.contains("host key mismatch") || lower.contains("re-pair") || lower.contains("host key changed") ->
+            "Host key changed. Sign in again and accept the new fingerprint. The saved row stays until you unpair it."
         lower.contains("public-key authentication") ||
             lower.contains("authentication failed") ||
             lower.contains("permission denied") ->
@@ -157,6 +164,17 @@ public const val PROVE_REJECTED_EN: String =
 
 public const val PROVE_REJECTED_ZH: String =
     "这台设备的配对已失效。在电脑上重新运行 pair，再扫新码。"
+
+private fun inviteFailedMessage(code: String): String =
+    when (code) {
+        "denied" -> "The computer declined this phone."
+        "timeout" -> "The computer did not confirm this phone in time."
+        "expired" -> "This invitation expired. Run pair again."
+        "used" -> "This invitation was already used. Run pair again."
+        "unauthorized" -> "This invitation was rejected. Scan the current code."
+        "duplicate_key", "duplicate_name" -> "This phone is already paired."
+        else -> "The computer did not finish pairing."
+    }
 
 internal fun String.sanitizeHostError(): String =
     when {

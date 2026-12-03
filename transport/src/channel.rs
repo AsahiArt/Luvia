@@ -49,7 +49,10 @@ enum Command {
     },
 }
 
-/// Bidirectional exec channel running only `luvia-host bridge`.
+/// Bidirectional SSH exec channel.
+///
+/// A device session runs `luvia-host bridge`. A personal account session runs
+/// `luvia-host account`. The bytes are the host prelude either way.
 #[derive(uniffi::Object)]
 pub struct BridgeChannel {
     tx: mpsc::Sender<Command>,

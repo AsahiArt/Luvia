@@ -19,6 +19,7 @@ import tech.asahiart.luvia.Capabilities
 import tech.asahiart.luvia.ConnectionFreshness
 import tech.asahiart.luvia.DiscoveredSession
 import tech.asahiart.luvia.Failure
+import tech.asahiart.luvia.HostRole
 import tech.asahiart.luvia.LuviaSession
 import tech.asahiart.luvia.Outcome
 import tech.asahiart.luvia.ResyncReason
@@ -99,6 +100,7 @@ internal class SessionEngine(
     private var caps: Capabilities? = null
     private var connectionFreshness: ConnectionFreshness = ConnectionFreshness.Offline
     private var backendName: String = "luvus"
+    private var announcedRole: HostRole? = null
 
     private var closed: Boolean = false
     private var nextId: Int = 0
@@ -116,6 +118,12 @@ internal class SessionEngine(
 
     fun freshness(): ConnectionFreshness = connectionFreshness
     fun backend(): String = backendName
+    fun announcedRole(): HostRole? = announcedRole
+
+    private fun noteOpened(opened: BridgeOpenResult) {
+        backendName = opened.backend
+        opened.role?.let { announcedRole = it }
+    }
 
 
     fun close() {
@@ -425,7 +433,7 @@ internal class SessionEngine(
         val framer = NdjsonFramer(channel)
         return try {
             framer.writeFrame(encodeOpenRequest(session))
-            backendName = decodeOpenResponse(framer.readFrame(), session)
+            noteOpened(decodeOpenResponse(framer.readFrame(), session))
 
             val id = allocateId()
             framer.writeFrame(encodeUhpRequest(UhpRequest(id, method, params, authToken)))
@@ -537,7 +545,7 @@ internal class SessionEngine(
         val framer = NdjsonFramer(channel)
         try {
             framer.writeFrame(encodeOpenRequest(session))
-            backendName = decodeOpenResponse(framer.readFrame(), session)
+            noteOpened(decodeOpenResponse(framer.readFrame(), session))
         } catch (e: Exception) {
             abandon(framer, channel)
             throw e

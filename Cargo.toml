@@ -1,5 +1,5 @@
 [workspace]
-members = ["host", "transport", "relay"]
+members = ["host", "transport", "relay", "wire"]
 
 resolver = "2"
 

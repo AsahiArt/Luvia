@@ -182,6 +182,12 @@ pub fn try_handle(
 }
 
 pub fn register(paths: &Paths, grant: &Grant, params: &Value) -> Result<Value> {
+    if crate::account::is_local_account(grant) {
+        return Err(Error::new(
+            "forbidden",
+            "local-account sessions do not register a device push token",
+        ));
+    }
     let kind = params
         .get("kind")
         .and_then(Value::as_str)
@@ -224,6 +230,12 @@ pub fn register(paths: &Paths, grant: &Grant, params: &Value) -> Result<Value> {
 }
 
 pub fn unregister(paths: &Paths, grant: &Grant) -> Result<Value> {
+    if crate::account::is_local_account(grant) {
+        return Err(Error::new(
+            "forbidden",
+            "local-account sessions do not register a device push token",
+        ));
+    }
     grant::update_push_registration(paths, &grant.id, None)?;
     Ok(json!({ "registered": false }))
 }

@@ -133,6 +133,9 @@ public class LuviaSession internal constructor(
     public val backend: String
         get() = engine.backend()
 
+    /** Unix-account or grant role from the bridge ready frame, when the host sent one. */
+    public fun announcedRole(): HostRole? = engine.announcedRole()
+
 
     public suspend fun snapshot(): Outcome<SessionSnapshot> = engine.snapshot()
 

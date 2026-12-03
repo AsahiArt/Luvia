@@ -56,6 +56,14 @@ public class ConnectedHost internal constructor(
 internal fun connectedHostForTest(client: LuviaClient): ConnectedHost =
     ConnectedHost(client) {}
 
+/**
+ * Wraps a personal-account SSH session as the same [ConnectedHost] the
+ * device path uses. [LocalAccountHost.close] shuts the session down;
+ * [ConnectedHost.close] also closes the client, and both closes are safe.
+ */
+internal fun connectedHostForAccount(account: LocalAccountHost): ConnectedHost =
+    ConnectedHost(account.client) { account.close() }
+
 public object DeviceKeys {
     public fun generate(): Outcome<GeneratedDeviceKey> =
         try {
@@ -189,6 +197,14 @@ internal fun mapTransport(error: Throwable): Failure {
                 return Failure.ProveRejected(current.code, current.reason)
             is TransportException.AuthRejected ->
                 return Failure.AuthRejected(current.reason)
+            is TransportException.InvalidInvite ->
+                return Failure.InvalidInvite(current.reason)
+            is TransportException.InviteFailed ->
+                return Failure.InviteFailed(current.code)
+            is TransportException.HostKeyPinRequired ->
+                return Failure.HostKeyPinRequired()
+            is TransportException.AccountRejected ->
+                return Failure.AccountRejected(current.code, current.reason)
         }
         current = current.cause
     }

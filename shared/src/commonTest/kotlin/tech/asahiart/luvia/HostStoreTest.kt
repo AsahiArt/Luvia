@@ -238,6 +238,59 @@ class HostStoreTest {
         assertEquals("New", hosts[1].name)
         assertEquals(9, hosts[1].lastUpdatedEpochMs)
         assertEquals("10.0.0.8", hosts[1].lastGood)
+        assertEquals(HostAccess.DeviceGrant, hosts[1].access)
+    }
+
+    @Test
+    fun missingAccessFieldStaysADeviceGrant() = runTest {
+        val hostId = "ab".repeat(16)
+        val catalog =
+            """{"version":2,"updatedEpochMs":1,"hosts":[{"id":"host-1","hostId":"$hostId","role":"Observer","port":22,"bridgePath":"/usr/local/bin/luvia-host","user":"misaka","hostKeys":["SHA256:ypeBEsobvcr6wjGzmiPcTaeG7/gUfE5yuYB3ha/uSLs"],"hints":["10.0.0.2"]}]}"""
+        val path = FileSystem.SYSTEM_TEMPORARY_DIRECTORY / "luvia-host-access-${Random.nextLong()}.json"
+        FileSystem.SYSTEM.write(path) { writeUtf8(catalog) }
+        val loaded = HostStore(path.toString(), backgroundScope).current().hosts.single()
+        assertEquals(HostAccess.DeviceGrant, loaded.access)
+        assertEquals(HostRole.Observer, loaded.role)
+    }
+
+    @Test
+    fun tailnetAccountRoundTripsThePinAndRejectsAnUnknownAccess() = runTest {
+        val path = FileSystem.SYSTEM_TEMPORARY_DIRECTORY / "luvia-host-account-${Random.nextLong()}.json"
+        val store = HostStore(path.toString(), backgroundScope)
+        val pin = "SHA256:ypeBEsobvcr6wjGzmiPcTaeG7/gUfE5yuYB3ha/uSLs"
+        store.upsert(
+            HostProfile(
+                id = "acct",
+                hostId = "cd".repeat(16),
+                name = "studio.ts.net",
+                user = "misaka",
+                hostKeys = setOf(pin),
+                bridgePath = "luvia-host account",
+                role = HostRole.Controller,
+                lastStatus = HostStatus.Unknown,
+                lastUpdatedEpochMs = 4,
+                topology = null,
+                hints = listOf("studio.ts.net"),
+                port = 22,
+                access = HostAccess.TailnetAccount,
+            ),
+        )
+        val loaded = store.current().hosts.single()
+        assertEquals(HostAccess.TailnetAccount, loaded.access)
+        assertEquals(setOf(pin), loaded.hostKeys)
+        val bytes = FileSystem.SYSTEM.read(path) { readUtf8() }
+        assertTrue(bytes.contains("\"access\":\"TailnetAccount\"") || bytes.contains("\"access\": \"TailnetAccount\""))
+        assertFalse(bytes.contains("BEGIN OPENSSH"))
+        assertFalse(bytes.contains("luvia3:"))
+        val thrown =
+            assertFailsWith<CorruptionException> {
+                HostCatalogOkioSerializer.readFrom(
+                    Buffer().writeUtf8(
+                        """{"version":3,"hosts":[{"id":"acct","hostId":"cd${"cd".repeat(15)}","role":"Controller","port":22,"bridgePath":"luvia-host account","access":"ssh","user":"misaka"}],"updatedEpochMs":1}""",
+                    ),
+                )
+            }
+        assertTrue(thrown.cause?.message?.contains("access") == true, thrown.toString())
     }
 }
 

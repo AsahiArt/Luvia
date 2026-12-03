@@ -102,13 +102,20 @@ class ScreenshotActivity : ComponentActivity() {
                     )
                     "transition" -> SampleShots.Transition()
                     else -> PairingScreen(
-                        pairing = PairingUiState(draft = SampleShots.draft()),
-                        onBegin = { _, _ -> },
-                        onComplete = { _, _ -> },
-                        onCancel = {},
-                        onClearError = {},
+                        tailnet = TailnetLoginUiState(
+                            address = "studio.ts.net",
+                            port = 22,
+                            username = "misaka",
+                            fingerprint = "SHA256:ypeBEsobvcr6wjGzmiPcTaeG7/gUfE5yuYB3ha/uSLs",
+                        ),
+                        invite = InviteDeviceUiState(),
+                        onObserveTailnet = { _, _, _ -> },
+                        onConfirmTailnet = {},
+                        onCancelTailnet = {},
+                        onBeginInvite = {},
+                        onRedeemInvite = {},
+                        onCancelInvite = {},
                         onBack = {},
-                        initialLongCode = SampleShots.goldenCode,
                     )
                 }
             }
@@ -118,9 +125,6 @@ class ScreenshotActivity : ComponentActivity() {
 
 private object SampleShots {
     const val shotNow: Long = 1_762_000_000_000L
-
-    const val goldenCode: String =
-        "luvia2:eyJ2IjoxLCJpZCI6IjA0ZWQxZTczNTk1NjBkNTA1ZmViODI5Zjk5NzFjNGE5IiwiZGsiOiJTSEEyNTY6S3VOWEllUXREYSt5WmxmOTd1QUhWV01QUXNwdzNHVmhlMnAzYzdOVXYzcyIsIm5hbWUiOiJZdWkubG9jYWwiLCJ1c2VyIjoibWlzYWthIiwicG9ydCI6MjIsImFkZHJzIjpbIjE5Mi4xNjguMS4xNiIsIjE3Mi4xOC4wLjEiLCJZdWkubG9jYWwiXSwiaGsiOlsiU0hBMjU2OjQ2bk5sakpMRmhzRmlvMW5sMUJUUWo5b2dSdnJFY2IzSkZIYWxwMVhqRFkiLCJTSEEyNTY6NjJFK2FEM1p2am9CV1ZwQjh2aE9aRzgzM3NaTGNxNHNSRmZIT011eHJ3QSIsIlNIQTI1NjpqVFBxMUwvQnB4R0JGRitmWjM0dU8rSE1vOVdNZTdmV3JlSDBYclIyT3NzIl0sInJvbGUiOiJjb250cm9sbGVyIn0"
 
     val hosts = listOf(
         HostUiModel(
@@ -356,19 +360,6 @@ private object SampleShots {
         ),
         paneId = "3",
     )
-
-    fun draft(): PairingDraft {
-        val ctor = PairingDraft::class.java.declaredConstructors.first { it.parameterCount == 6 }
-        ctor.isAccessible = true
-        return ctor.newInstance(
-            "手机",
-            HostRole.Controller,
-            "ssh-ed25519 AAAA",
-            "SHA256:KuNXIeQtDa+yZlf97uAHVWMPQspw3GVhe2p3c7NUv3s",
-            "luvia-host pair --name 手机 --role controller --key ssh-ed25519 AAAA --short",
-            "debug",
-        ) as PairingDraft
-    }
 
     @Composable
     fun Chat() {

@@ -25,6 +25,7 @@ data class HostUiModel(
     val hasSnapshot: Boolean = false,
     val firstBlockedPaneId: String? = null,
     val backend: String = "luvus",
+    val isTailnetAccount: Boolean = false,
 )
 
 enum class ConnectionBadge { Live, Connecting, Stale, Offline }

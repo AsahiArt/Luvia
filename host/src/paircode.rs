@@ -1,7 +1,5 @@
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use qrcode::render::unicode::Dense1x2;
-use qrcode::{EcLevel, QrCode};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
@@ -129,15 +127,7 @@ pub fn pairing_code(grant: &Grant, facts: &HostFacts) -> Result<String> {
     PairingPayload::from_grant(grant, facts)?.encode()
 }
 
-pub fn render_qr(code: &str) -> Result<String> {
-    let qr = QrCode::with_error_correction_level(code.as_bytes(), EcLevel::L).map_err(|error| {
-        Error::new(
-            "invalid_pairing",
-            format!("cannot render pairing QR: {error}"),
-        )
-    })?;
-    Ok(qr.render::<Dense1x2>().quiet_zone(true).build())
-}
+pub use crate::termqr::render_qr;
 
 pub fn json_output(grant: &Grant, code: &str, payload: &PairingPayload) -> Result<String> {
     Ok(serde_json::to_string(&serde_json::json!({
@@ -252,13 +242,17 @@ mod tests {
 
     #[test]
     fn qr_fits_a_normal_terminal() {
-        let code = pairing_code(&grant(), &facts()).unwrap();
-        let qr = render_qr(&code).unwrap();
+        let code = "luvia3:ASImERERERERERERERERERERERERERERERERERERERERERExMDAuNjQuMC44";
+        let qr = render_qr(code).unwrap();
         assert!(qr.contains('█') || qr.contains('▀') || qr.contains('▄') || qr.contains(' '));
         assert!(qr.lines().count() > 4);
         let width = qr
             .lines()
-            .map(|line| line.chars().count())
+            .map(|line| {
+                line.chars()
+                    .filter(|ch| matches!(ch, '█' | '▀' | '▄' | ' '))
+                    .count()
+            })
             .max()
             .unwrap_or(0);
         assert!(

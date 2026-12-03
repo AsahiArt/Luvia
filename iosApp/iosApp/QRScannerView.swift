@@ -5,11 +5,12 @@ import UIKit
 struct QRScannerView: View {
     var onCode: (String) -> Void
     var onUnavailable: () -> Void
+    var onDenied: () -> Void
     var onCancel: () -> Void
 
     var body: some View {
         ZStack {
-            QRScannerRepresentable(onCode: onCode, onUnavailable: onUnavailable)
+            QRScannerRepresentable(onCode: onCode, onUnavailable: onUnavailable, onDenied: onDenied)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .ignoresSafeArea()
             scanChrome
@@ -110,17 +111,20 @@ private struct CornerBrackets: Shape {
 private struct QRScannerRepresentable: UIViewControllerRepresentable {
     var onCode: (String) -> Void
     var onUnavailable: () -> Void
+    var onDenied: () -> Void
 
     func makeUIViewController(context: Context) -> QRScannerViewController {
         let controller = QRScannerViewController()
         controller.onCode = onCode
         controller.onUnavailable = onUnavailable
+        controller.onDenied = onDenied
         return controller
     }
 
     func updateUIViewController(_ uiViewController: QRScannerViewController, context: Context) {
         uiViewController.onCode = onCode
         uiViewController.onUnavailable = onUnavailable
+        uiViewController.onDenied = onDenied
     }
 
     static func dismantleUIViewController(_ uiViewController: QRScannerViewController, coordinator: ()) {
@@ -131,6 +135,7 @@ private struct QRScannerRepresentable: UIViewControllerRepresentable {
 final class QRScannerViewController: UIViewController, AVCaptureMetadataOutputObjectsDelegate {
     var onCode: ((String) -> Void)?
     var onUnavailable: (() -> Void)?
+    var onDenied: (() -> Void)?
 
     private let session = AVCaptureSession()
     private let sessionQueue = DispatchQueue(label: "tech.asahiart.luvia.qr")
@@ -191,12 +196,12 @@ final class QRScannerViewController: UIViewController, AVCaptureMetadataOutputOb
                     if granted {
                         self?.configureSession()
                     } else {
-                        self?.reportUnavailable()
+                        self?.reportDenied()
                     }
                 }
             }
         case .denied, .restricted:
-            reportUnavailable()
+            reportDenied()
         @unknown default:
             reportUnavailable()
         }
@@ -264,6 +269,13 @@ final class QRScannerViewController: UIViewController, AVCaptureMetadataOutputOb
         DispatchQueue.main.async { [weak self] in
             guard let self, !self.isBeingDismissed else { return }
             self.onUnavailable?()
+        }
+    }
+
+    private func reportDenied() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.isBeingDismissed else { return }
+            self.onDenied?()
         }
     }
 

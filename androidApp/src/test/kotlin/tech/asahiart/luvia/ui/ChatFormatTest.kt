@@ -20,4 +20,19 @@ class ChatFormatTest {
         assertEquals(PROVE_REJECTED_ZH, localizeUiMessage(PROVE_REJECTED_EN))
         assertEquals(HANDSHAKE_FAILED_ZH, localizeUiMessage(HANDSHAKE_FAILED_EN))
     }
+
+    @Test
+    fun pairingFailuresUseTheChineseCopy() {
+        assertEquals("这台电脑拒绝了这台手机。", localizeUiMessage("The computer declined this phone."))
+        assertEquals(
+            "邀请已过期。请在电脑上重新运行 pair。",
+            localizeUiMessage("This invitation expired. Run pair again."),
+        )
+        assertEquals("这台电脑拒绝了个人登录。", localizeUiMessage("The computer rejected the personal login."))
+        assertEquals("SSH 端口必须在 1 到 65535 之间。", localizeUiMessage("SSH port must be between 1 and 65535."))
+        assertEquals("相机不可用。", localizeUiMessage("相机不可用。"))
+        val changed = localizeUiMessage("Host key changed. Re-pair this Host.")
+        assertEquals("主机密钥变了。请重新登录并接受新指纹。已保存的一行会留到你取消配对。", changed)
+        assertFalse(changed.contains("重新配对"))
+    }
 }

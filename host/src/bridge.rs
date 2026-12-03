@@ -23,14 +23,14 @@ pub const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Idle timeout for stdio. `SO_RCVTIMEO` only works on sockets; sshd feeds the
 /// forced command a pipe, so `poll(2)` is used instead.
-struct IdleTimeout<R> {
+pub(crate) struct IdleTimeout<R> {
     inner: R,
     fd: RawFd,
     timeout: Duration,
 }
 
 impl<R> IdleTimeout<R> {
-    fn new(inner: R, fd: RawFd, timeout: Duration) -> Self {
+    pub(crate) fn new(inner: R, fd: RawFd, timeout: Duration) -> Self {
         Self { inner, fd, timeout }
     }
 }
@@ -90,6 +90,8 @@ fn reject_tty(stdin_is_tty: bool, stdout_is_tty: bool) -> Result<()> {
 }
 
 pub fn run(paths: &Paths) -> Result<()> {
+    // Device-key forced command. The role is the proved grant only.
+    // `luvia-host account` is a different command; frames cannot select it.
     let stdin = io::stdin();
     let stdout = io::stdout();
     reject_tty(stdin.is_terminal(), stdout.is_terminal())?;
@@ -97,6 +99,7 @@ pub fn run(paths: &Paths) -> Result<()> {
     let mut input = BufReader::new(IdleTimeout::new(stdin, stdin_fd, IDLE_TIMEOUT));
     let mut output = stdout;
     let grant = crate::auth::handshake(paths, &mut input, &mut output)?;
+    debug_assert!(!crate::account::is_local_account(&grant));
     serve(&grant, paths, &mut input, &mut output)
 }
 
@@ -106,14 +109,15 @@ pub fn serve(
     input: &mut (impl BufRead + Send),
     output: &mut (impl Write + Send),
 ) -> Result<()> {
-    let prelude = match frames::read_text_frame(input, "prelude") {
-        Ok(text) => match prelude::parse_prelude(&text) {
-            Ok(prelude) => prelude,
-            Err(error) => {
-                write_prelude_error(output, &error)?;
-                return Err(error);
-            }
-        },
+    let text = match frames::read_text_frame(input, "prelude") {
+        Ok(text) => text,
+        Err(error) => {
+            write_prelude_error(output, &error)?;
+            return Err(error);
+        }
+    };
+    let prelude = match prelude::parse_prelude(&text) {
+        Ok(prelude) => prelude,
         Err(error) => {
             write_prelude_error(output, &error)?;
             return Err(error);
@@ -126,7 +130,7 @@ pub fn serve(
                 .iter()
                 .map(|session| Value::Object(session.metadata()))
                 .collect();
-            write_json_frame(output, &prelude::discover_response(metadata))?;
+            write_json_frame(output, &prelude::discover_response(metadata, grant.role))?;
             Ok(())
         }
         Prelude::Open { session } => open_session(grant, paths, &session, input, output),
@@ -156,7 +160,7 @@ fn open_session(
         }
         write_json_frame(
             output,
-            &prelude::ready_frame_with_backend(&selected.name, "herdr"),
+            &prelude::ready_frame_with_backend(&selected.name, "herdr", grant.role),
         )?;
         let _lease = match crate::channels::acquire(paths, &grant.id, 80) {
             Ok(lease) => lease,
@@ -167,7 +171,7 @@ fn open_session(
         };
         return crate::herdr::serve(grant, paths, &selected, input, output);
     }
-    write_json_frame(output, &prelude::ready_frame(&selected.name))?;
+    write_json_frame(output, &prelude::ready_frame(&selected.name, grant.role))?;
     let caps = match uhp::fetch_capabilities(&selected.address, selected.evidence) {
         Ok(caps) => caps,
         Err(error) => {
@@ -725,6 +729,43 @@ mod tests {
         let request = br#"{"id":"1","method":"ping","params":{},"auth":"secret"}"#;
         let err = prepare_request(&grant, &caps, &tokens, request).unwrap_err();
         assert_eq!(err.code, "auth_rejected");
+    }
+
+    #[test]
+    fn application_params_are_not_treated_as_an_account_switch() {
+        let caps = capabilities::fixture();
+        let tokens = tokens();
+        let grant = grant();
+        assert_eq!(grant.role, Role::Observer);
+        for request in [
+            br#"{"id":"1","method":"ping","mode":"account"}"#.as_slice(),
+            br#"{"id":"1","method":"ping","params":{},"role":"controller"}"#.as_slice(),
+            br#"{"id":"1","method":"session.snapshot","personal":true}"#.as_slice(),
+        ] {
+            let err = prepare_request(&grant, &caps, &tokens, request).unwrap_err();
+            assert_eq!(err.code, "invalid_request", "{request:?}");
+            assert_eq!(grant.role, Role::Observer);
+        }
+        let unknown = prepare_request(
+            &grant,
+            &caps,
+            &tokens,
+            br#"{"id":"1","method":"luvia.account","params":{}}"#,
+        )
+        .unwrap_err();
+        assert_eq!(unknown.code, "forbidden");
+        let prepared = prepare_request(
+            &grant,
+            &caps,
+            &tokens,
+            br#"{"id":"1","method":"ping","params":{"role":"controller","note":"personal"}}"#,
+        )
+        .unwrap();
+        assert_eq!(prepared.token_kind, TokenKind::Action);
+        assert_eq!(grant.role, Role::Observer);
+        let injected: Value = serde_json::from_slice(&prepared.injected).unwrap();
+        assert_eq!(injected["auth"], "luv_tok_action");
+        assert_eq!(injected["params"]["role"], "controller");
     }
 
     #[test]

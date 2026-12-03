@@ -24,6 +24,7 @@ import okio.Path.Companion.toPath
 import tech.asahiart.luvia.AgentStatus
 import tech.asahiart.luvia.AgentSummary
 import tech.asahiart.luvia.CachedTopology
+import tech.asahiart.luvia.HostAccess
 import tech.asahiart.luvia.HostCatalog
 import tech.asahiart.luvia.HostProfile
 import tech.asahiart.luvia.HostRole
@@ -40,7 +41,7 @@ private val cacheJson: Json =
         explicitNulls = false
     }
 
-internal const val HOST_CATALOG_VERSION: Int = 2
+internal const val HOST_CATALOG_VERSION: Int = 3
 
 @Serializable
 internal data class HostCatalogFile(
@@ -65,6 +66,7 @@ internal data class HostFile(
     val hostKeys: Set<String> = emptySet(),
     val hints: List<String> = emptyList(),
     val lastGood: String? = null,
+    val access: String = HostAccess.DeviceGrant.name,
 )
 
 @Serializable
@@ -267,6 +269,12 @@ private fun rejectInvalidHostCatalog(text: String) {
         if (bridgePath.isNullOrEmpty()) {
             throw IllegalArgumentException("host file is missing bridgePath")
         }
+        if (host.containsKey("access") && host["access"] != null && host["access"] !is JsonNull) {
+            val access = (host["access"] as? JsonPrimitive)?.contentOrNull
+            if (access != HostAccess.DeviceGrant.name && access != HostAccess.TailnetAccount.name) {
+                throw IllegalArgumentException("host file access is invalid")
+            }
+        }
     }
 }
 
@@ -325,6 +333,7 @@ private fun HostFile.toPublic(): HostProfile =
         hostKeys = hostKeys,
         hints = hints,
         lastGood = lastGood,
+        access = hostAccess(access),
     )
 
 private fun HostProfile.toFile(): HostFile =
@@ -343,6 +352,7 @@ private fun HostProfile.toFile(): HostFile =
         hostKeys = hostKeys,
         hints = hints,
         lastGood = lastGood,
+        access = access.name,
     )
 
 private fun TopologyFile.toPublic(): CachedTopology =
@@ -439,6 +449,13 @@ private fun AgentSummary.toFile(): AgentFile =
  */
 private fun agentStatus(raw: String): AgentStatus =
     AgentStatus.entries.firstOrNull { it.name == raw } ?: parseAgentStatus(raw.lowercase())
+
+private fun hostAccess(raw: String): HostAccess =
+    when (raw) {
+        HostAccess.TailnetAccount.name -> HostAccess.TailnetAccount
+        HostAccess.DeviceGrant.name -> HostAccess.DeviceGrant
+        else -> throw IllegalArgumentException("host file access is invalid")
+    }
 
 /** A role other than Observer or Controller is a corrupt cache, not a fallback. */
 private fun hostRole(raw: String): HostRole =

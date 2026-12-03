@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -36,6 +37,15 @@ use crate::BRIDGE_COMMAND;
 
 const DNS_TIMEOUT: Duration = Duration::from_millis(1_500);
 const TCP_TIMEOUT: Duration = Duration::from_secs(3);
+/// Account and invite dial only. Wider than the SSH race's 1.5s lookup so a
+/// slow resolver is not failed before the caller's deadline, still bounded so
+/// DNS cannot consume that whole deadline.
+const DIAL_DNS_BUDGET: Duration = Duration::from_secs(5);
+/// Per-address TCP cap for account and invite. The caller's deadline is the
+/// overall budget; one address must not spend it.
+const DIAL_TCP_BUDGET: Duration = Duration::from_secs(3);
+const DIAL_MAX_ADDRESSES: usize = 8;
+const DIAL_LOOKUP_CAP: usize = 16;
 /// Race probe only: TCP connect start through the first Prove+ack.
 const PROVE_BUDGET: Duration = Duration::from_secs(10);
 /// Each channel opened after the probe: open + Prove + ack, from that open.
@@ -275,7 +285,7 @@ fn promote_verified_auth_failure(err: TransportError, host_key_verified: bool) -
     }
 }
 
-fn map_handshake_error(err: TransportError) -> TransportError {
+pub(crate) fn map_handshake_error(err: TransportError) -> TransportError {
     match err {
         // `read_ssh_id` returns Disconnect on a clean FIN before a valid
         // SSH identification line. That is ClosedBeforeBanner.
@@ -292,6 +302,109 @@ fn map_handshake_error(err: TransportError) -> TransportError {
         }
         other => other,
     }
+}
+
+pub(crate) async fn connect_tcp(
+    host: &str,
+    port: u16,
+    deadline: Instant,
+) -> Result<TcpStream, TransportError> {
+    if host.is_empty() {
+        return Err(TransportError::io("host and user are required"));
+    }
+    let dns_budget = dial_dns_budget(remaining_until(deadline));
+    if dns_budget.is_zero() {
+        return Err(TransportError::io("candidate timeout"));
+    }
+    let looked_up =
+        match tokio::time::timeout(dns_budget, tokio::net::lookup_host((host, port))).await {
+            Ok(Ok(addrs)) => addrs.take(DIAL_LOOKUP_CAP).collect::<Vec<_>>(),
+            Ok(Err(_)) => return Err(TransportError::io("dns failed")),
+            Err(_) => return Err(TransportError::io("dns timeout")),
+        };
+    if looked_up.is_empty() {
+        return Err(TransportError::io("dns failed"));
+    }
+    connect_socket_addrs(prepare_dial_addrs(looked_up), deadline).await
+}
+
+/// Try each address with its own TCP budget. A refusal or timeout on an
+/// earlier address does not end the dial while the caller deadline remains.
+pub(crate) async fn connect_socket_addrs(
+    addrs: Vec<SocketAddr>,
+    deadline: Instant,
+) -> Result<TcpStream, TransportError> {
+    if addrs.is_empty() {
+        return Err(TransportError::io("dns failed"));
+    }
+    let mut last = TransportError::io("connect timeout");
+    for addr in addrs {
+        let budget = dial_attempt_budget(remaining_until(deadline));
+        if budget.is_zero() {
+            return Err(
+                if matches!(last, TransportError::Io { ref reason } if reason == "connect timeout")
+                {
+                    TransportError::io("candidate timeout")
+                } else {
+                    last
+                },
+            );
+        }
+        match tokio::time::timeout(budget, TcpStream::connect(addr)).await {
+            Ok(Ok(stream)) => {
+                let _ = stream.set_nodelay(true);
+                return Ok(stream);
+            }
+            Ok(Err(err)) => last = TransportError::from_connect_io(err),
+            Err(_) => last = TransportError::io("connect timeout"),
+        }
+    }
+    Err(last)
+}
+
+fn dial_dns_budget(remaining: Duration) -> Duration {
+    remaining.min(DIAL_DNS_BUDGET)
+}
+
+fn dial_attempt_budget(remaining: Duration) -> Duration {
+    remaining.min(DIAL_TCP_BUDGET)
+}
+
+/// Keep the first address's family first, then alternate, and cap the list so
+/// a long AAAA set cannot hide every A record.
+fn prepare_dial_addrs(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    let prefer_v6 = matches!(addrs.first().map(SocketAddr::ip), Some(IpAddr::V6(_)));
+    let mut v6 = Vec::new();
+    let mut v4 = Vec::new();
+    for addr in addrs {
+        if addr.is_ipv6() {
+            v6.push(addr);
+        } else {
+            v4.push(addr);
+        }
+    }
+    let mut ordered = Vec::with_capacity(v6.len() + v4.len());
+    let mut index = 0;
+    while index < v6.len() || index < v4.len() {
+        if prefer_v6 {
+            if index < v6.len() {
+                ordered.push(v6[index]);
+            }
+            if index < v4.len() {
+                ordered.push(v4[index]);
+            }
+        } else {
+            if index < v4.len() {
+                ordered.push(v4[index]);
+            }
+            if index < v6.len() {
+                ordered.push(v6[index]);
+            }
+        }
+        index += 1;
+    }
+    ordered.truncate(DIAL_MAX_ADDRESSES);
+    ordered
 }
 
 async fn lookup_host(host: &str, port: u16) -> Result<std::net::SocketAddr, TransportError> {
@@ -576,6 +689,60 @@ mod tests {
         assert_eq!(TCP_TIMEOUT, Duration::from_secs(3));
         assert_eq!(PROVE_BUDGET, Duration::from_secs(10));
         assert_eq!(CHANNEL_PROVE_BUDGET, Duration::from_secs(10));
+        assert!(DIAL_DNS_BUDGET > DNS_TIMEOUT);
+        assert!(DIAL_DNS_BUDGET <= Duration::from_secs(5));
+        assert_eq!(DIAL_TCP_BUDGET, TCP_TIMEOUT);
+        assert!((2..=8).contains(&DIAL_MAX_ADDRESSES));
+        assert_eq!(
+            dial_attempt_budget(Duration::from_secs(30)),
+            DIAL_TCP_BUDGET
+        );
+        assert_eq!(
+            dial_attempt_budget(Duration::from_secs(1)),
+            Duration::from_secs(1)
+        );
+        assert_eq!(dial_dns_budget(Duration::from_secs(30)), DIAL_DNS_BUDGET);
+    }
+
+    #[test]
+    fn dial_order_alternates_families_without_dropping_the_second() {
+        let v4_a: std::net::SocketAddr = "192.0.2.1:22".parse().unwrap();
+        let v4_b: std::net::SocketAddr = "192.0.2.2:22".parse().unwrap();
+        let v6_a: std::net::SocketAddr = "[2001:db8::1]:22".parse().unwrap();
+        let v6_b: std::net::SocketAddr = "[2001:db8::2]:22".parse().unwrap();
+        let v6_rest: Vec<std::net::SocketAddr> = (3..16)
+            .map(|n| format!("[2001:db8::{n}]:22").parse().unwrap())
+            .collect();
+        assert_eq!(
+            prepare_dial_addrs(vec![v4_a, v6_a, v4_b, v6_b]),
+            vec![v4_a, v6_a, v4_b, v6_b]
+        );
+        assert_eq!(prepare_dial_addrs(vec![v6_a, v4_a]), vec![v6_a, v4_a]);
+        let mut crowded = vec![v6_a];
+        crowded.extend(v6_rest);
+        crowded.push(v4_a);
+        let ordered = prepare_dial_addrs(crowded);
+        assert_eq!(ordered.len(), DIAL_MAX_ADDRESSES);
+        assert!(
+            ordered.contains(&v4_a),
+            "an A record must survive a long AAAA list"
+        );
+    }
+
+    #[test]
+    fn dial_tries_a_later_address_after_the_first_refuses() {
+        let refused_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let refused = refused_listener.local_addr().unwrap();
+        drop(refused_listener);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let good = listener.local_addr().unwrap();
+        let stream = crate::runtime::runtime().block_on(connect_socket_addrs(
+            vec![refused, good],
+            Instant::now() + Duration::from_secs(2),
+        ));
+        let stream = stream.expect("second address must be attempted");
+        assert_eq!(stream.peer_addr().unwrap(), good);
+        let _ = listener.accept();
     }
 
     #[test]

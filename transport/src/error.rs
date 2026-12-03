@@ -55,6 +55,20 @@ pub enum TransportError {
     InvalidReadBound { max_bytes: u32 },
     #[error("ssh transport failure: {reason}")]
     Io { reason: String },
+    #[error("invalid invite: {reason}")]
+    InvalidInvite { reason: String },
+    /// Invite channel finished without a profile. [code] is a fixed token
+    /// (`unauthorized`, `expired`, `used`, `denied`, `timeout`, `rejected`,
+    /// `duplicate_key`, `duplicate_name`, `failed`), never the response body.
+    #[error("invite failed: {code}")]
+    InviteFailed { code: String },
+    /// Account connect was asked to run without a stored host-key pin.
+    /// Observation is a different call and does not authorize this one.
+    #[error("persisted host-key pin is required")]
+    HostKeyPinRequired,
+    /// `luvia-host account` answered the discover probe with an error frame.
+    #[error("account bridge rejected: {code}")]
+    AccountRejected { code: String, reason: String },
 }
 
 impl TransportError {

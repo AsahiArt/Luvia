@@ -1,0 +1,19 @@
+class LuviaHost < Formula
+  desc "Owner-local SSH companion that pairs devices and bridges UHP over a forced command"
+  homepage "https://github.com/AsahiArt/Luvia"
+  url "https://github.com/AsahiArt/Luvia/releases/download/v@VERSION@/luvia-host-universal-apple-darwin.tar.gz"
+  version "@VERSION@"
+  sha256 "@SHA256@"
+  license "Apache-2.0"
+
+  depends_on :macos
+  depends_on "qrencode"
+
+  def install
+    bin.install "luvia-host"
+  end
+
+  test do
+    system bin/"luvia-host", "--version"
+  end
+end

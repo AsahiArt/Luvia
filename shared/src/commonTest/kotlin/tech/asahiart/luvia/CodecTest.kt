@@ -143,7 +143,10 @@ class CodecTest {
             """{"version":1,"sessions":[{"name":"default","default":true,"running":true,"transport":"unix_socket"}]}""",
         )
         encodeOpenRequest("default")
-        decodeOpenResponse("""{"version":1,"status":"ready","session":"default"}""", "default")
+        assertEquals(
+            "luvus",
+            decodeOpenResponse("""{"version":1,"status":"ready","session":"default"}""", "default").backend,
+        )
         val pathError =
             assertFailsWith<CodecException> {
                 decodeOpenResponse(
@@ -179,11 +182,26 @@ class CodecTest {
         assertEquals("herdr", decodeOpenResponse(
             """{"version":1,"status":"ready","session":"herdr","server":{"backend":"herdr"}}""",
             "herdr",
-        ))
+        ).backend)
         assertEquals("luvus", decodeOpenResponse(
             """{"version":1,"status":"ready","session":"default"}""",
             "default",
-        ))
+        ).backend)
+        val observer =
+            decodeDiscoverResponse(
+                """{"version":1,"role":"observer","sessions":[{"name":"default","default":true,"running":true,"transport":"unix_socket"}]}""",
+            )
+        assertEquals(HostRole.Observer, observer.role)
+        assertEquals(
+            HostRole.Controller,
+            decodeOpenResponse(
+                """{"version":1,"status":"ready","session":"default","role":"controller"}""",
+                "default",
+            ).role,
+        )
+        assertFailsWith<CodecException> {
+            decodeDiscoverResponse("""{"version":1,"sessions":[],"role":"admin"}""")
+        }
     }
 
 

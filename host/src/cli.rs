@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, IsTerminal, Read, Write};
 
 use std::path::PathBuf;
 
@@ -34,15 +34,18 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Grant a durable device pairing from one OpenSSH public key
+    /// Grant a device. With `--key` or a piped key, install that key now.
+    /// On a terminal with no key, show a one-time invitation QR instead.
     Pair {
-        /// Human-readable device name stored with the grant
+        /// Human-readable device name stored with the grant.
+        /// Not used for an invitation; the phone sends its own name.
         #[arg(long)]
-        name: String,
+        name: Option<String>,
         /// Observer (read) or controller (read, workspace, agent, terminal, orchestration)
-        #[arg(long, value_enum)]
+        #[arg(long, value_enum, default_value = "observer")]
         role: Role,
-        /// OpenSSH public key. If omitted, the key is read from stdin.
+        /// OpenSSH public key. Omit it on a terminal to start an invitation QR.
+        /// Omit it on a pipe to read the key from stdin.
         #[arg(long, value_name = "OPENSSH_PUBLIC_KEY")]
         key: Option<String>,
         /// Reachable host address, best-first. Repeatable. Overrides auto-detection.
@@ -70,6 +73,21 @@ pub enum Command {
         /// Port for POST /pair/redeem
         #[arg(long, default_value_t = crate::shortcode::DEFAULT_SHORT_REDEEM_PORT)]
         short_port: u16,
+        /// Host-first invitation, also the default on a terminal when `--key`
+        /// is omitted. The QR carries only an address, port, and one-use
+        /// secret. The phone submits a device key; this terminal confirms the
+        /// fingerprint and the host-assigned role before any grant.
+        #[arg(long)]
+        invite: bool,
+        /// Invitation lifetime in seconds, from 30 to 300
+        #[arg(long, default_value_t = crate::invite::DEFAULT_INVITE_TTL_SECS)]
+        invite_ttl: u64,
+        /// Seconds to wait for the confirmation phrase, from 15 to 180
+        #[arg(long, default_value_t = crate::invite::DEFAULT_CONFIRM_TTL_SECS)]
+        confirm_ttl: u64,
+        /// TCP port the phone uses to submit its device key
+        #[arg(long, default_value_t = crate::invite::DEFAULT_REDEEM_PORT)]
+        invite_port: u16,
     },
     /// Re-print the pairing QR and luvia2: payload for an existing grant
     PairCode {
@@ -114,6 +132,17 @@ pub enum Command {
     /// Forced-command UHP bridge. Invoked by sshd, not by the device client directly.
     /// The device id is proven inside the bridge; this command takes no `--device`.
     Bridge,
+    /// Personal local-account bridge. A Tailscale SSH login should force this
+    /// command. A device-key frame cannot select it.
+    Account,
+    /// Role served by `luvia-host account` for one local Unix user.
+    AccountRole {
+        /// Unix account name. The phone cannot choose this.
+        user: String,
+        /// Observer or controller
+        #[arg(long, value_enum)]
+        role: Role,
+    },
     /// Subscribe to Luvus (or poll Herdr) and post content-free push wakes
     Watch {
         /// Herdr poll interval in seconds when Luvus is not running
@@ -138,7 +167,38 @@ pub fn run() -> Result<()> {
             short_code,
             short_ttl,
             short_port,
+            invite,
+            invite_ttl,
+            confirm_ttl,
+            invite_port,
         } => {
+            if !no_qr && !json {
+                crate::termqr::require_qrencode()?;
+            }
+            if starts_invite(invite, &key, io::stdin().is_terminal()) {
+                if !invite && name.is_some() {
+                    return Err(Error::new(
+                        "invalid_args",
+                        "pair without --key on a terminal starts an invitation and takes the device name from the phone; pass --key to pair a key you already have",
+                    ));
+                }
+                return run_invite(
+                    &paths,
+                    role,
+                    name,
+                    key,
+                    &addresses,
+                    port,
+                    tailnet_name,
+                    no_qr,
+                    json,
+                    short_code,
+                    invite_ttl,
+                    confirm_ttl,
+                    invite_port,
+                );
+            }
+            let name = name.ok_or_else(|| Error::new("invalid_args", "pair requires --name"))?;
             let short = short_opts(short_code, short_ttl, short_port)?;
             let key = parse_openssh_public_key(&read_public_key(key)?)?;
             let exe = host_executable()?;
@@ -192,7 +252,180 @@ pub fn run() -> Result<()> {
             Ok(())
         }
         Command::Bridge => crate::bridge::run(&paths),
+        Command::Account => crate::account::run(&paths),
+        Command::AccountRole { user, role } => {
+            crate::account::set_role(&paths, &user, role)?;
+            println!("account role {user} {}", role.as_str());
+            Ok(())
+        }
         Command::Watch { interval_secs } => crate::watch::run(&paths, interval_secs),
+    }
+}
+
+fn starts_invite(invite: bool, key: &Option<String>, stdin_is_terminal: bool) -> bool {
+    invite || (key.is_none() && stdin_is_terminal)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_invite(
+    paths: &Paths,
+    role: Role,
+    name: Option<String>,
+    key: Option<String>,
+    addresses: &[String],
+    port: Option<u16>,
+    tailnet_name: Option<String>,
+    no_qr: bool,
+    json: bool,
+    short_code: bool,
+    invite_ttl: u64,
+    confirm_ttl: u64,
+    invite_port: u16,
+) -> Result<()> {
+    if short_code {
+        return Err(Error::new(
+            "invalid_args",
+            "pair --invite does not mint a short code",
+        ));
+    }
+    if name.is_some() || key.is_some() {
+        return Err(Error::new(
+            "invalid_args",
+            "pair --invite takes the device name and key from the phone",
+        ));
+    }
+    let exe = host_executable()?;
+    let facts = prepared_facts(paths, &exe, addresses, port, tailnet_name)?;
+    let running = crate::invite::start(
+        paths,
+        &exe,
+        role,
+        &facts,
+        crate::invite::InviteOptions {
+            ttl_secs: invite_ttl,
+            confirm_secs: confirm_ttl,
+            redeem_port: invite_port,
+            bind: None,
+        },
+        Box::new(move |device, role| {
+            confirm_from_terminal(device, role, std::time::Duration::from_secs(confirm_ttl))
+        }),
+    )?;
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "invite": true,
+                "address": running.address,
+                "port": running.redeem_port,
+                "role": role.as_str(),
+                "ttl_secs": invite_ttl,
+                "code": running.code,
+            })
+        );
+    } else {
+        eprintln!(
+            "Invite as {}. The QR is only the bootstrap (address, port, one-use secret).\n\
+             The host-key pins and luvia2: profile are sent after you confirm the device.",
+            role.as_str()
+        );
+        if !no_qr {
+            print!("{}", paircode::render_qr(&running.code)?);
+        }
+        println!("{}", running.code);
+        eprintln!(
+            "When the phone connects, the name, fingerprint, and role are shown.\n\
+             Compare the fingerprint with the phone if you want, then type yes once."
+        );
+    }
+    let _ = io::stderr().flush();
+    match running.wait()? {
+        crate::invite::InviteEnd::Granted {
+            id,
+            fingerprint,
+            role,
+            ..
+        } => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "status": "granted",
+                        "id": id,
+                        "fingerprint": fingerprint,
+                        "role": role.as_str(),
+                    })
+                );
+            } else {
+                println!("granted {id} {role} {fingerprint}");
+            }
+            Ok(())
+        }
+        crate::invite::InviteEnd::Denied => Err(Error::new(
+            "denied",
+            "invitation denied; no grant was written",
+        )),
+        crate::invite::InviteEnd::TimedOut => Err(Error::new(
+            "timeout",
+            "confirmation timed out; no grant was written",
+        )),
+        crate::invite::InviteEnd::Expired => Err(Error::new(
+            "expired",
+            "invitation expired before a device submitted a key",
+        )),
+        crate::invite::InviteEnd::Rejected => Err(Error::new(
+            "rejected",
+            "invitation submission was rejected; no grant was written",
+        )),
+        crate::invite::InviteEnd::Failed { message } => Err(Error::new("invalid_invite", message)),
+    }
+}
+
+fn confirm_from_terminal(
+    device: &crate::invite::SubmittedDevice,
+    role: Role,
+    timeout: std::time::Duration,
+) -> crate::invite::Decision {
+    if !crate::invite::confirmation_grants("yes", &device.fingerprint, role) {
+        return crate::invite::Decision::Deny;
+    }
+    eprintln!(
+        "\nName: {}\nFingerprint: {}\nRole: {}\n\
+         Compare the fingerprint with the phone if you want.\n\
+         Type `yes` to grant this name, fingerprint, and role. Anything else denies. Waiting {}s.",
+        device.name,
+        device.fingerprint,
+        role.as_str(),
+        timeout.as_secs()
+    );
+    let _ = io::stderr().flush();
+    let line = read_stdin_line(timeout);
+    let decision = crate::invite::decision_from_line(line.as_deref(), &device.fingerprint, role);
+    match decision {
+        crate::invite::Decision::Grant => eprintln!("granting {}", device.fingerprint),
+        crate::invite::Decision::Deny => eprintln!("denied; no grant written"),
+        crate::invite::Decision::Timeout => eprintln!("timed out; no grant written"),
+    }
+    decision
+}
+
+fn read_stdin_line(timeout: std::time::Duration) -> Option<String> {
+    let millis = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
+    let ready = unsafe {
+        let mut pfd = libc::pollfd {
+            fd: 0,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        libc::poll(&mut pfd, 1, millis)
+    };
+    if ready <= 0 {
+        return None;
+    }
+    let mut line = String::new();
+    match io::stdin().read_line(&mut line) {
+        Ok(0) | Err(_) => Some(String::new()),
+        Ok(_) => Some(line),
     }
 }
 
@@ -299,12 +532,9 @@ fn print_pairing(
     if let Some(short) = short {
         println!("{}", short.banner());
     }
-    println!("Scan this QR code in the Luvia app.");
     if !no_qr {
-        match paircode::render_qr(code) {
-            Ok(qr) => println!("{qr}"),
-            Err(error) => eprintln!("luvia-host: {error}"),
-        }
+        println!("Scan this QR code in the Luvia app.");
+        print!("{}", paircode::render_qr(code)?);
     }
     println!("{code}");
     Ok(())
@@ -357,7 +587,7 @@ mod tests {
             Command::Pair {
                 name, role, key, ..
             } => {
-                assert_eq!(name, "iPhone");
+                assert_eq!(name.as_deref(), Some("iPhone"));
                 assert_eq!(role, Role::Controller);
                 assert_eq!(
                     key.as_deref(),
@@ -442,6 +672,90 @@ mod tests {
     fn bridge_does_not_accept_a_device_argument() {
         Cli::try_parse_from(["luvia-host", "bridge"]).expect("bridge takes no device id");
         assert!(Cli::try_parse_from(["luvia-host", "bridge", "--device", "abcd"]).is_err());
+    }
+
+    #[test]
+    fn pair_invite_does_not_require_a_device_name() {
+        let cli = Cli::try_parse_from([
+            "luvia-host",
+            "pair",
+            "--invite",
+            "--role",
+            "observer",
+            "--address",
+            "100.64.0.8",
+        ])
+        .expect("pair --invite must parse");
+        match cli.command {
+            Command::Pair {
+                invite,
+                name,
+                key,
+                role,
+                invite_ttl,
+                confirm_ttl,
+                invite_port,
+                ..
+            } => {
+                assert!(invite);
+                assert!(name.is_none());
+                assert!(key.is_none());
+                assert_eq!(role, Role::Observer);
+                assert_eq!(invite_ttl, crate::invite::DEFAULT_INVITE_TTL_SECS);
+                assert_eq!(confirm_ttl, crate::invite::DEFAULT_CONFIRM_TTL_SECS);
+                assert_eq!(invite_port, crate::invite::DEFAULT_REDEEM_PORT);
+            }
+            other => panic!("expected pair, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn account_command_takes_no_mode_flag() {
+        Cli::try_parse_from(["luvia-host", "account"]).expect("account");
+        assert!(Cli::try_parse_from(["luvia-host", "account", "--role", "controller"]).is_err());
+        let cli = Cli::try_parse_from([
+            "luvia-host",
+            "account-role",
+            "misaka",
+            "--role",
+            "controller",
+        ])
+        .expect("account-role");
+        match cli.command {
+            Command::AccountRole { user, role } => {
+                assert_eq!(user, "misaka");
+                assert_eq!(role, Role::Controller);
+            }
+            other => panic!("expected account-role, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pair_without_a_key_on_a_terminal_starts_an_invitation() {
+        let cli = Cli::try_parse_from(["luvia-host", "pair"]).expect("bare pair must parse");
+        match cli.command {
+            Command::Pair {
+                name,
+                key,
+                role,
+                invite,
+                ..
+            } => {
+                assert!(name.is_none());
+                assert!(key.is_none());
+                assert!(!invite);
+                assert_eq!(role, Role::Observer);
+                assert!(starts_invite(invite, &key, true));
+                assert!(!starts_invite(invite, &key, false));
+            }
+            other => panic!("expected pair, got {other:?}"),
+        }
+        assert!(starts_invite(true, &Some("ssh-ed25519 AAAA".into()), false));
+        assert!(!starts_invite(
+            false,
+            &Some("ssh-ed25519 AAAA".into()),
+            true
+        ));
     }
 
     #[test]

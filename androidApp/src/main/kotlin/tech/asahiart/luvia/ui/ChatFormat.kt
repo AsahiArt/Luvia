@@ -40,7 +40,21 @@ internal fun localizeUiMessage(message: String): String {
         lower.contains("no longer available") -> "这个窗格已经不在了。换一个正在运行的窗格，或刷新。"
         lower.contains("still handling a previous message") -> "agent 还在处理上一条消息。等它完成。"
         lower.contains("screen changed") -> "agent 的画面变了。刷新后再发按键。"
-        lower.contains("host key changed") || lower.contains("host key mismatch") -> "主机密钥变了。请重新配对。"
+        lower.contains("the computer declined this phone") -> "这台电脑拒绝了这台手机。"
+        lower.contains("did not confirm this phone in time") -> "电脑没有在时限内确认这台手机。"
+        lower.contains("invitation expired") -> "邀请已过期。请在电脑上重新运行 pair。"
+        lower.contains("invitation was already used") -> "邀请已经用过。请在电脑上重新运行 pair。"
+        lower.contains("invitation was rejected") || lower.contains("invitation is not valid") ->
+            "邀请被拒绝。请扫描当前的码。"
+        lower.contains("already paired") -> "这台手机已经配对过。"
+        lower.contains("did not finish pairing") -> "电脑没有完成配对。"
+        lower.contains("rejected the personal login") -> "这台电脑拒绝了个人登录。"
+        lower.contains("ssh port must be between") -> "SSH 端口必须在 1 到 65535 之间。"
+        lower.contains("enter a device name") -> "请填写设备名称。"
+        lower.contains("fingerprint was not confirmed") -> "没有接受这段 SSH 指纹。没有保存。"
+        lower.contains("confirm this computer's ssh fingerprint") -> "先确认这台电脑的 SSH 指纹，再连接。"
+        lower.contains("host key changed") || lower.contains("host key mismatch") || lower.contains("re-pair") ->
+            "主机密钥变了。请重新登录并接受新指纹。已保存的一行会留到你取消配对。"
         message == PROVE_REJECTED_EN || lower.contains("no pairing grant") || lower.contains("no longer paired") ->
             PROVE_REJECTED_ZH
         message == HANDSHAKE_FAILED_EN || lower.contains("handshake with the host failed") ->
@@ -54,20 +68,6 @@ internal fun localizeUiMessage(message: String): String {
         lower.contains("observe still works") -> message.substringBefore("Observe").trim() + " 观察仍然有效。"
         else -> message
     }
-}
-
-internal fun formatRemaining(ms: Long): String {
-    val total = (ms / 1000).coerceAtLeast(0)
-    return "%d:%02d".format(total / 60, total % 60)
-}
-
-internal fun looksLikeTailscale(address: String): Boolean {
-    val host = address.substringBefore('%').substringBefore('/')
-    val parts = host.split('.')
-    if (parts.size != 4) return false
-    val first = parts[0].toIntOrNull() ?: return false
-    val second = parts[1].toIntOrNull() ?: return false
-    return first == 100 && second in 64..127
 }
 
 @Composable
@@ -96,6 +96,15 @@ internal fun HostUiModel.connectionCopy(): String =
     } else {
         connection.chromeLabel()
     }
+
+/** Account rows reconnect with the stored pin. Device rows still use their grant. */
+@Composable
+internal fun hostListLine(host: HostUiModel): String {
+    val access = stringResource(if (host.isTailnetAccount) R.string.access_account else R.string.access_device)
+    val who = listOf(host.user, host.address).filter { it.isNotBlank() }.joinToString("@")
+    val status = host.connectionCopy()
+    return if (who.isEmpty()) "$access · $status" else "$access · $who · $status"
+}
 
 @Composable
 internal fun ConnectionBadge.chromeLabel(): String =

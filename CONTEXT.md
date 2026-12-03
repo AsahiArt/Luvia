@@ -23,7 +23,7 @@ The `luvia2:` payload a Host emits once per Grant. It pins the Host's SSH key fi
 _Avoid_: QR, token, invite
 
 **Role**:
-What a Grant lets a Device do: Observer (read) or Controller (read plus workspace, agent, terminal, orchestration).
+What a Grant lets a Device do, or what a personal login's Unix account may do: Observer (read) or Controller (read plus workspace, agent, terminal, orchestration). The host assigns it. A personal login stays Observer until the bridge reports the account role.
 _Avoid_: Permission level, mode
 
 ### Authority
