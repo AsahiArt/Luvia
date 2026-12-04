@@ -49,7 +49,7 @@ endif
 .PHONY: help doctor \
 	mobile android android-build android-install android-release android-device \
 	android-emulator \
-	ios ios-build ios-device ios-sim ios-open ios-compile ios-test ios-framework \
+	ios ios-build ios-device ios-usb ios-sim ios-open ios-compile ios-test ios-framework \
 	ios-sync-shared \
 	host host-dev host-test \
 	shared-test test test-rust test-kotlin test-android \
@@ -61,6 +61,7 @@ help: ## List targets
 	@echo
 	@echo "  ANDROID_SERIAL=...     pin one adb serial (else every physical phone)"
 	@echo "  IOS_UDID=...           pin one iPhone, or a Simulator with make ios-sim"
+	@echo "  make ios-usb            install and launch on USB-connected iPhones only"
 	@echo "  make android-emulator  x86_64 ABI and an AVD"
 	@echo "  make ios-sim           Simulator only"
 
@@ -211,6 +212,13 @@ ios: ios-sync-shared ## Build, install, and launch on every connected iPhone
 	export IOS_UDID="$(IOS_UDID)"; \
 	pick="$$(python3 "$(IOS_PICK)")"; \
 	devices="$$(printf '%s\n' "$$pick" | awk '/^device /{print}')"; \
+	if [ "$(IOS_USB_ONLY)" = 1 ]; then \
+	  devices="$$(printf '%s\n' "$$devices" | awk '$$4 == "usb" {print}')"; \
+	  if [ -z "$$devices" ]; then \
+	    echo "No USB-connected iOS device found." >&2; \
+	    exit 1; \
+	  fi; \
+	fi; \
 	if [ -n "$$devices" ]; then \
 	  echo "$$devices" | while read -r _k udid _ident how; do echo "iOS physical device $$udid ($$how)"; done; \
 	  xcodebuild \
@@ -288,6 +296,9 @@ ios: ios-sync-shared ## Build, install, and launch on every connected iPhone
 
 ios-device: ## Install and launch on every paired iPhone (USB or wireless)
 	IOS_FORCE_DEVICE=1 IOS_UDID="$(IOS_UDID)" $(MAKE) ios
+
+ios-usb: ## Install and launch on USB-connected iPhones only
+	IOS_USB_ONLY=1 IOS_FORCE_DEVICE=1 IOS_UDID="$(IOS_UDID)" $(MAKE) ios
 
 ios-sim: ## Install and launch on the iOS Simulator only
 	IOS_FORCE_SIM=1 IOS_UDID="$(IOS_UDID)" $(MAKE) ios
