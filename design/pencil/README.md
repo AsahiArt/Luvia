@@ -1,15 +1,18 @@
-# 待验收：当前 `luvia.pen` 不是已通过的设计验收稿
+# Luvia · Pencil 官方源稿
 
-**PENDING ACCEPTANCE.** 2026-11-15 归档的是 2026-11-13 原生化修订。上传到 `design/pencil` **不代表设计验收通过**，也不要把当前 `luvia.pen` 整份标成已定稿。
+2026-12-04（Asia/Shanghai）Misaka 确认：原生化后的 `luvia.pen` 是官方 Pencil 源稿。
 
 | 文件 | 角色 | sha256 | 状态 |
 |---|---|---|---|
-| `luvia.pen` | 2026-11-13 01:12（Asia/Shanghai）原生化修订，2050190 bytes | `d4744771c549a8c34f368d40399f571326f125efac232a9e740d21373b352d14` | **待设计验收**。不是新的实现基准。 |
-| `luvia-ba9bd691-approved-baseline.pen` | 2026-11-10 已定稿源稿的工作区副本，与入库时的 `luvia.pen` 逐字节相同（1811557 bytes，git blob `fda8735d28a24d81a22063b8b928d4e6bacc74ea`） | `ba9bd6910bb2933bdaed94f8543629a38ade95bc9bfe69b56d9fa822edb9a1b2` | **已定稿源稿**。实现与视觉核对仍以它为准。 |
+| `luvia.pen` | 2026-11-13 01:12（Asia/Shanghai）原生化修订，2050190 bytes | `d4744771c549a8c34f368d40399f571326f125efac232a9e740d21373b352d14` | **官方源稿** |
 
-`png/`、`docs/`、`assets/`、`compare-small.png` 仍是上述 ba9bd 源稿的 2026-11-10 入库导出与文档，**不是** d474 新导出，本归档保持逐字节不变。已定稿与待验收边界见 `STATUS-MARKERS.md`，22 个 screen frame 见 `frame-index.json`。
+2026-11-10 工作区副本 `luvia-ba9bd691-approved-baseline.pen`（sha256 `ba9bd6910bb2933bdaed94f8543629a38ade95bc9bfe69b56d9fa822edb9a1b2`，1811557 bytes，git blob `fda8735d28a24d81a22063b8b928d4e6bacc74ea`）已从工作树删除，仍在 git 历史里（`10cd76d`；当时树上的 `design/pencil/luvia.pen` 与该副本逐字节相同，树 `a1375f93a1fe0614aeaa89362b5efe307b631af7`）。
 
-下文从「Luvia · Pencil 设计稿（定稿）」起是 2026-11-10 已入库说明原文，验收依据未改写。
+2026-11-19 的 `62048a5` 曾在六个文本节点加上 `fontWeight: "normal"`，工作树一度变成 sha256 `00a4e770fd5be118bcf1f76a3a27fb9917b11c41edfea5bba0334c6445920a57`（2050462 bytes）。2026-12-04 确认的官方字节是上面的 d474，本文件已恢复为该内容。
+
+`png/`、`docs/`、`compare-small.png` 仍是 ba9bd 源稿的 2026-11-10 入库导出与文档，**不是** d474 的导出，本轮保持逐字节不变。`assets/` 已从工作树删除：官方 d474 源稿没有 image fill，也不引用这些位图；git 历史保留。状态见 `STATUS-MARKERS.md`，22 个 screen frame 见 `frame-index.json`。
+
+下文帧表和 UX 摘录沿用 2026-11-10 入库说明，帧表未改。文件角色以文首为准。
 
 ---
 
@@ -19,15 +22,11 @@ Luvia 定稿设计稿的 Pencil 版，按 Android（Material You）和 iOS（Liq
 
 ## 文件
 
-- `luvia.pen`：当前文件是 2026-11-13 原生化修订（d474），**待设计验收**。见文首。
-- `luvia-ba9bd691-approved-baseline.pen`：2026-11-10 已定稿源稿副本（ba9bd）。不要只依赖 git 历史。
-- `STATUS-MARKERS.md`、`frame-index.json`：已定稿 / 待验收标记。上传不等于验收通过。
-
-- `luvia.pen`：Pencil 源文件（pen.dev 2.22）。每个分区是一个顶层灰底 frame，里面每张屏一个 frame，frame 名 = 下表「frame」列。
-- `png/<frame>.png`：Pencil 导出图，倍率与原稿 PNG 相同。
-- `compare.png`：原稿 vs Pencil 对照总表；`_cmp/<frame>.png` 是单张「原稿 | Pencil | 差异」。
-- `assets/`：位图资源（照片、截图类素材，以及少量无法用矢量表达的效果的栅格化，见「保真说明」）。
-- `docs/`：原规格文档原样拷贝（未改字）。
+- `luvia.pen`：官方 Pencil 源文件（pen.dev 2.22），sha256 `d4744771c549a8c34f368d40399f571326f125efac232a9e740d21373b352d14`。每个分区是一个顶层灰底 frame，里面每张屏一个 frame，frame 名 = 下表「frame」列。
+- `png/<frame>.png`：2026-11-10 ba9bd 源稿的 Pencil 导出，倍率与原稿 PNG 相同。**不是** d474 的导出。
+- `compare-small.png`：同一时期的 ba9bd 对照图。**不是** d474 的导出。旧说明中的 `compare.png` 与 `_cmp/<frame>.png` 没有随当前树入库。
+- `docs/`：规格文档原样拷贝（未改字）。
+- `assets/` 与 `luvia-ba9bd691-approved-baseline.pen` 已不在工作树中，见文首。
 
 ## 总定稿（wow · Chat-first · 双端原生皮肤）
 
@@ -462,9 +461,10 @@ Luvia 定稿设计稿的 Pencil 版，按 Android（Material You）和 iOS（Liq
 - `luvus-mobile/` 的早期方向（native-a 以外、wow 以前的稿）。
 
 ## 保真说明
+- 本节描述 2026-11-10 ba9bd 源稿入库时的对照，不是 d474 的新导出。`png/` 与 `compare-small.png` 仍是那次导出。
 - 对照方法：同一份 HTML 在 Chrome 里截原稿，Pencil 导出同倍率 PNG，逐张并排目检，再算像素差（`_build.json` 里的 mean，0–255）。各帧 mean 在 1–8 之间。偏高的是 iOS 帧：原稿 PNG 圆角外露出了机身灰底，Pencil 导出是透明底，再加上深色底上的文字抗锯齿。
-- 栅格化的部分：iOS 转场帧里加了 `filter: blur/brightness/saturate` 的背景层，带 mask 的终端渐隐区，以及含 mask / filter / pattern 的 SVG。Pencil 没有对应属性，这些改成位图填充（在 `assets/`）。其他都是可编辑图层：agent 官方标、pi 标、图标都转成了 path。
+- 栅格化的部分：iOS 转场帧里加了 `filter: blur/brightness/saturate` 的背景层，带 mask 的终端渐隐区，以及含 mask / filter / pattern 的 SVG。Pencil 没有对应属性，ba9bd 源稿把这些改成位图填充，文件曾放在 `assets/`。官方 d474 源稿没有 image fill，不引用这些位图；`assets/` 已于 2026-12-04 从工作树删除，git 历史保留。其他都是可编辑图层：agent 官方标、pi 标、图标都转成了 path。
 - 虚线边框、iOS 配对页的虚线进度环、翻卡帧的边缘斜纹（repeating-linear-gradient）：按 Chrome 的画法（虚线长度和间距的取法相同）算成填充 path，图层名 `border-dashed` / `bg-stripes`，不占位图。要改虚线粗细或间距，改 HTML 后重新生成。
-- `assets/` 里只剩转场帧的位图；按显示尺寸的 2 倍封顶，PNG 用 pngquant（仅视觉无损时）+ oxipng 压缩，由 `tool/slim_assets.py` 在生成时自动处理。
+- 删除前，`assets/` 里只剩转场帧的位图；按显示尺寸的 2 倍封顶，PNG 用 pngquant（仅视觉无损时）+ oxipng 压缩，由 `tool/slim_assets.py` 在生成时自动处理。这些文件已不在工作树中。
 - 已知差异：iOS 的 SF Pro 在 Pencil 里没有，用 Inter 代替，和原 HTML 在这台机器上的渲染一致，但和真机 SF 有字宽差别。另外「 · 」两侧的空格比原稿略宽 1–2px。
 - Liquid Glass 的背景模糊用 Pencil 的 `background_blur` 表达；`inset 0 0 0 Npx` 这类细线改成内描边；元素本来就有描边的，叠一个描边矩形。

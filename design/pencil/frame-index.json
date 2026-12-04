@@ -1,27 +1,26 @@
 {
   "generated_at": "2026-11-15T21:36:00+08:00",
   "timezone": "Asia/Shanghai",
-  "note": "frame_key 即 README 中的 frame 名，也是 .pen 内屏幕 frame 名。本轮未用 pen CLI 抽取内部节点 UUID（避免对源稿做 --out 写入）。子图层名存在 lv-*-N 编号，不是独立屏幕。",
-  "implementation_baseline_pen": {
-    "sha256": "ba9bd6910bb2933bdaed94f8543629a38ade95bc9bfe69b56d9fa822edb9a1b2",
-    "size": 1811557,
-    "git_blob_sha": "fda8735d28a24d81a22063b8b928d4e6bacc74ea",
-    "remote": "AsahiArt/Luvia main design/pencil/luvia.pen @ tree a1375f93a1fe0614aeaa89362b5efe307b631af7",
-    "local_sources": [
-      "/workspace/designer/pencil/slim/luvia/luvia.pen",
-      "/workspace/designer/pencil/_backup-2026-11-13/luvia/luvia.pen"
-    ]
-  },
-  "pending_acceptance_pen": {
+  "status_updated_at": "2026-12-04",
+  "note": "frame_key 即 README 中的 frame 名，也是 .pen 内屏幕 frame 名。本轮未用 pen CLI 抽取内部节点 UUID（避免对源稿做 --out 写入）。子图层名存在 lv-*-N 编号，不是独立屏幕。2026-12-04 起官方源稿是 luvia.pen（d474）。帧表正文未改画，只更新了源稿状态。png/ 与 compare-small.png 仍是 ba9bd 导出，不是 d474 导出。",
+  "official_pen": {
+    "path": "design/pencil/luvia.pen",
     "sha256": "d4744771c549a8c34f368d40399f571326f125efac232a9e740d21373b352d14",
     "size": 2050190,
-    "git_blob_sha_local_only": "d007ab13521dc98a9a989e680af7143c34b8ff31",
-    "local": "/workspace/designer/pencil/luvia/luvia.pen",
+    "git_blob_sha": "d007ab13521dc98a9a989e680af7143c34b8ff31",
     "mtime": "2026-11-13 01:12 Asia/Shanghai",
-    "status": "pending-design-acceptance",
-    "not_an_implementation_baseline": true,
-    "upload_authorized_2026-11-15_21:34": true,
-    "upload_does_not_mean_accepted": true
+    "confirmed": "2026-12-04 Asia/Shanghai",
+    "status": "official-manuscript"
+  },
+  "removed_from_tree": {
+    "ba9bd_working_copy": {
+      "path": "design/pencil/luvia-ba9bd691-approved-baseline.pen",
+      "sha256": "ba9bd6910bb2933bdaed94f8543629a38ade95bc9bfe69b56d9fa822edb9a1b2",
+      "size": 1811557,
+      "git_blob_sha": "fda8735d28a24d81a22063b8b928d4e6bacc74ea",
+      "history": "10cd76d / tree a1375f93a1fe0614aeaa89362b5efe307b631af7 design/pencil/luvia.pen"
+    },
+    "assets": "design/pencil/assets/ 已删除。官方 d474 源稿无 image fill，不引用这些位图。git 历史保留。"
   },
   "top_level_groups": [
     "android-final-rev",
@@ -43,10 +42,10 @@
       ],
       "content_status": "finalized",
       "implement_now": true,
-      "nativeization": "section-delta-pending-acceptance",
+      "nativeization": "section-delta",
       "html": "/workspace/designer/luvia/final-rev-2026-11-06/android/01-pair.html",
       "orig_png": "/workspace/designer/luvia/final-rev-2026-11-06/png/android-01-pair@2x.png",
-      "approval": "wow 定稿结构；final-rev CHANGES 全面屏。11-13 sec-lv-and-01-pair 有差，改画待验收。",
+      "approval": "wow 定稿结构；final-rev CHANGES 全面屏。11-13 sec-lv-and-01-pair 相对 ba9bd 导出有差。2026-12-04 起官方源稿是 d474；入库 png 仍是 ba9bd 导出。",
       "ux_docs": [
         "docs/final-rev-CHANGES.md",
         "docs/wow-CONCLUSION.md",
@@ -200,10 +199,10 @@
       ],
       "content_status": "finalized",
       "implement_now": true,
-      "nativeization": "full-frame-delta-pending-acceptance",
+      "nativeization": "full-frame-delta",
       "html": "/workspace/designer/luvia/final-rev-2026-11-06/android/05-transition.html",
       "orig_png": "/workspace/designer/luvia/final-rev-2026-11-06/png/android-05-transition@2x.png",
-      "approval": "wow 默认收口 Android 350ms container transform。实现用原稿/已入库导出；d474 after 全帧有差，不能当新基准。",
+      "approval": "wow 默认收口 Android 350ms container transform。相对 ba9bd 导出，d474 全帧有差。2026-12-04 起官方源稿是 d474；入库 png 仍是 ba9bd 导出。",
       "ux_docs": [
         "docs/wow-CONCLUSION.md",
         "docs/final-rev-CHANGES.md"
@@ -226,10 +225,10 @@
       ],
       "content_status": "finalized",
       "implement_now": true,
-      "nativeization": "full-frame-and-section-delta-pending-acceptance",
+      "nativeization": "full-frame-and-section-delta",
       "html": "/workspace/designer/luvus-mobile/native-a/wow/ios/01-pair.html",
       "orig_png": "/workspace/designer/luvus-mobile/native-a/wow/png/ios-01-pair@2x.png",
-      "approval": "wow 定稿；默认收口暗场+蓝点球体。d474 after 全帧+截面有差，不能当新基准。",
+      "approval": "wow 定稿；默认收口暗场+蓝点球体。相对 ba9bd 导出，d474 全帧和截面有差。2026-12-04 起官方源稿是 d474；入库 png 仍是 ba9bd 导出。",
       "ux_docs": [
         "docs/wow-CONCLUSION.md"
       ],
@@ -355,10 +354,10 @@
       ],
       "content_status": "finalized",
       "implement_now": true,
-      "nativeization": "full-frame-delta-pending-acceptance",
+      "nativeization": "full-frame-delta",
       "html": "/workspace/designer/luvus-mobile/native-a/wow/ios/05-transition.html",
       "orig_png": "/workspace/designer/luvus-mobile/native-a/wow/png/ios-05-transition@2x.png",
-      "approval": "wow 默认收口 iOS ~0.42s spring。实现用原稿/已入库导出；d474 after 全帧有差。",
+      "approval": "wow 默认收口 iOS ~0.42s spring。相对 ba9bd 导出，d474 全帧有差。2026-12-04 起官方源稿是 d474；入库 png 仍是 ba9bd 导出。",
       "ux_docs": [
         "docs/wow-CONCLUSION.md"
       ],
@@ -643,5 +642,5 @@
       "note": "选定前按 HANDOFF §5 FilterChip。"
     }
   ],
-  "png_export_warning": "pencil/luvia/png 与远端 png 为 ba9bd 导出（2026-11-12 10:04），不是 d474 导出。"
+  "png_export_warning": "pencil/luvia/png 与远端 png 为 ba9bd 导出（2026-11-12 10:04），不是 d474 导出。compare-small.png 同样不是 d474 导出。2026-12-04 起官方源稿是 luvia.pen（d474）。"
 }

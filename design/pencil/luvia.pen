@@ -12473,8 +12473,7 @@
                               "content": "claude-code · 80×32",
                               "lineHeight": 1.303,
                               "fontFamily": "JetBrains Mono",
-                              "fontSize": 9.977,
-                              "fontWeight": "normal"
+                              "fontSize": 9.977
                             },
                             {
                               "type": "frame",
@@ -12906,8 +12905,7 @@
                       "content": "t = 210 / 350 ms",
                       "lineHeight": 1.2776,
                       "fontFamily": "JetBrains Mono",
-                      "fontSize": 10.958,
-                      "fontWeight": "normal"
+                      "fontSize": 10.958
                     },
                     {
                       "type": "frame",
@@ -12948,8 +12946,7 @@
                       "content": "顶栏的实时终端缩略图本身放大成全屏 pane；返回时缩回原\n位。对话被推后、加 scrim，不是新开一页。",
                       "lineHeight": 1.4167,
                       "fontFamily": "Roboto",
-                      "fontSize": 12,
-                      "fontWeight": "normal"
+                      "fontSize": 12
                     }
                   ]
                 }
@@ -27522,7 +27519,6 @@
                   "lineHeight": 1.2761,
                   "fontFamily": "Inter",
                   "fontSize": 10.971,
-                  "fontWeight": "normal",
                   "letterSpacing": -0.16
                 },
                 {
@@ -28105,7 +28101,6 @@
                   "lineHeight": 1.2736,
                   "fontFamily": "JetBrains Mono",
                   "fontSize": 10.993,
-                  "fontWeight": "normal",
                   "letterSpacing": -0.16
                 },
                 {
@@ -28148,7 +28143,6 @@
                   "lineHeight": 1.4167,
                   "fontFamily": "Inter",
                   "fontSize": 12,
-                  "fontWeight": "normal",
                   "letterSpacing": -0.16
                 }
               ]
